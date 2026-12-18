@@ -1,13 +1,19 @@
+mod asr;
 mod cli_detect;
 mod config;
 mod domain;
+mod engine;
 mod storage;
 mod update;
 
+use asr::AsrManager;
 use cli_detect::CliToolStatus;
 use config::AppConfig;
-use domain::{Candidate, Rubric};
-use tauri::{LogicalSize, Manager, Size};
+use domain::{Candidate, RadarSignal, Rubric};
+use engine::{AnalysisResult, ParsedResumeMeta};
+use std::fs;
+use tauri::{LogicalSize, Manager, Size, State};
+use update::{UpdatePolicy, UpdateState};
 
 #[tauri::command]
 fn cmd_detect_local_clis() -> Vec<CliToolStatus> {
@@ -59,6 +65,90 @@ fn cmd_export_markdown(candidate: Candidate) -> String {
     domain::export_candidate_markdown(&candidate)
 }
 
+#[tauri::command]
+fn cmd_write_text_file(file_path: String, content: String) -> Result<(), String> {
+    let p = std::path::Path::new(&file_path);
+    let tmp = p.with_extension("tmp");
+    fs::write(&tmp, content.as_bytes()).map_err(|e| format!("写入文件失败: {e}"))?;
+    fs::rename(&tmp, p).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("保存文件失败: {e}")
+    })
+}
+
+#[tauri::command]
+fn cmd_check_update_policy(policy: UpdatePolicy) -> UpdateState {
+    update::evaluate_update(env!("CARGO_PKG_VERSION"), &policy)
+}
+
+#[tauri::command]
+async fn cmd_test_engine(cfg: AppConfig) -> Result<String, String> {
+    engine::test_engine(&cfg).await
+}
+
+#[tauri::command]
+async fn cmd_analyze_live(
+    cfg: AppConfig,
+    candidate: Candidate,
+    rubric: Rubric,
+) -> Result<AnalysisResult, String> {
+    engine::analyze_live(&cfg, &candidate, &rubric).await
+}
+
+#[tauri::command]
+async fn cmd_parse_resume_ai(
+    cfg: AppConfig,
+    candidate: Candidate,
+    rubric: Rubric,
+) -> Result<ParsedResumeMeta, String> {
+    engine::parse_resume_ai(&cfg, &candidate, &rubric).await
+}
+
+#[tauri::command]
+async fn cmd_generate_final_report(
+    cfg: AppConfig,
+    candidate: Candidate,
+    rubric: Rubric,
+) -> Result<String, String> {
+    engine::generate_final_report(&cfg, &candidate, &rubric).await
+}
+
+#[tauri::command]
+async fn cmd_analyze_audio_file(
+    cfg: AppConfig,
+    audio_path: String,
+    candidate: Candidate,
+) -> Result<Vec<RadarSignal>, String> {
+    engine::analyze_audio_file(&cfg, &audio_path, &candidate).await
+}
+
+#[tauri::command]
+async fn cmd_asr_start(
+    app: tauri::AppHandle,
+    state: State<'_, AsrManager>,
+    cfg: AppConfig,
+    candidate_id: String,
+    channel: String,
+) -> Result<String, String> {
+    state.start(app, &cfg, &candidate_id, &channel).await
+}
+
+#[tauri::command]
+async fn cmd_asr_push_audio(
+    state: State<'_, AsrManager>,
+    pcm_base64: String,
+) -> Result<(), String> {
+    state.push_pcm_base64(&pcm_base64).await
+}
+
+#[tauri::command]
+async fn cmd_asr_stop(
+    app: tauri::AppHandle,
+    state: State<'_, AsrManager>,
+) -> Result<Option<String>, String> {
+    state.stop(app).await
+}
+
 /// 一键切换「完整工作台」与「伴随浮窗（HUD）」模式
 #[tauri::command]
 fn cmd_set_hud_mode(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
@@ -85,6 +175,7 @@ fn cmd_set_hud_mode(app: tauri::AppHandle, enabled: bool) -> Result<(), String> 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(AsrManager::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             cmd_detect_local_clis,
@@ -97,6 +188,16 @@ pub fn run() {
             cmd_save_candidates,
             cmd_import_resume_pdf,
             cmd_export_markdown,
+            cmd_write_text_file,
+            cmd_check_update_policy,
+            cmd_test_engine,
+            cmd_analyze_live,
+            cmd_parse_resume_ai,
+            cmd_generate_final_report,
+            cmd_analyze_audio_file,
+            cmd_asr_start,
+            cmd_asr_push_audio,
+            cmd_asr_stop,
             cmd_set_hud_mode,
         ])
         .run(tauri::generate_context!())

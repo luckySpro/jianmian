@@ -1,6 +1,6 @@
 [package]
 name = "interview-copilot-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Interview Copilot 跨平台实时面试副驾"
 authors = ["M&J Group <473276@qq.com>"]
 edition = "2021"
@@ -21,3 +21,8 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 semver = "1"
 dirs = "6"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+base64 = "0.22"

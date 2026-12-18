@@ -106,6 +106,14 @@ pub struct Candidate {
     pub signals: Vec<RadarSignal>,
     pub utterances: Vec<Utterance>,
     pub resume_text: String,
+    #[serde(default)]
+    pub resume_pdf: String,
+    #[serde(default)]
+    pub progress_summary: String,
+    #[serde(default)]
+    pub final_report: String,
+    #[serde(default)]
+    pub last_audio_path: String,
 }
 
 fn rubric_path() -> Result<PathBuf, String> {
@@ -206,6 +214,10 @@ pub fn demo_candidates() -> Vec<Candidate> {
                 },
             ],
             resume_text: "林知行 | 26岁 | 3年全栈开发经验（Rust / TypeScript / Vue / Python）...".to_string(),
+            resume_pdf: String::new(),
+            progress_summary: "AI 工具投入真实且有明确排坑案例，对短期驻场态度务实，建议继续深挖 FDE 客户沟通与系统边界。".to_string(),
+            final_report: String::new(),
+            last_audio_path: String::new(),
         },
         Candidate {
             id: "demo-2".to_string(),
@@ -234,6 +246,10 @@ pub fn demo_candidates() -> Vec<Candidate> {
             signals: vec![],
             utterances: vec![],
             resume_text: String::new(),
+            resume_pdf: String::new(),
+            progress_summary: String::new(),
+            final_report: String::new(),
+            last_audio_path: String::new(),
         },
     ]
 }
@@ -304,6 +320,10 @@ pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
         signals: vec![],
         utterances: vec![],
         resume_text: extracted,
+        resume_pdf: file_path.to_string(),
+        progress_summary: String::new(),
+        final_report: String::new(),
+        last_audio_path: String::new(),
     };
 
     let mut list = load_candidates()?;

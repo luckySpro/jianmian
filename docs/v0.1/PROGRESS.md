@@ -4,3 +4,4 @@
 | --- | --- | --- | --- |
 | 2026-12-18 21:42 | 规划 | 更新技能视觉规范，初始化仓库与 v0.1 三份长任务文档 | 搭建 Tauri 2 + Vue 3 跨平台骨架 |
 | 2026-12-18 21:57 | MVP 交付 | 完成 Tauri 2 + Vue 3 桌面端核心与模型/本地 CLI 检测设置，Rust 4 项单测通过并成功打包 macOS `Interview Copilot.app` (10.57 MiB) | 接入实时音频流转写与跨平台 CI 发行 |
+| 2026-12-18 22:07 | v0.2.0 完整可用 | 接通真实 AI 引擎（agy/claude/codex/gemini/ollama/OpenAI 兼容）、百炼 paraformer-realtime-v2 流式 WebSocket ASR、16kHz PCM 麦克风采集与 ffmpeg MP3 归档、AI 简历解析、6 节终评弹窗、Track B 原声精听与原生 `.md` 导出；Rust 零警告、5/5 单测通过，重新打包 `Interview Copilot.app` (14.60 MiB) | 按需补充 CAM++ 声纹 ONNX 自动分角色、线上双轨系统音频采集与跨平台 CI 发行 |

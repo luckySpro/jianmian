@@ -23,6 +23,8 @@ pub fn enriched_path_dirs() -> Vec<PathBuf> {
     let extra_static = [
         "/opt/homebrew/bin",
         "/usr/local/bin",
+        "/Applications/ServBay/package/node/current/bin",
+        "/Applications/ServBay/bin",
         "/usr/bin",
         "/bin",
     ];
@@ -35,6 +37,7 @@ pub fn enriched_path_dirs() -> Vec<PathBuf> {
     if let Some(home) = dirs::home_dir() {
         let user_bins = [
             home.join(".local/bin"),
+            home.join(".gemini/bin"),
             home.join(".cargo/bin"),
             home.join(".npm-global/bin"),
             home.join(".volta/bin"),

@@ -86,4 +86,37 @@ export interface Candidate {
   signals: RadarSignal[];
   utterances: Utterance[];
   resume_text: string;
+  resume_pdf: string;
+  progress_summary: string;
+  final_report: string;
+  last_audio_path: string;
+}
+
+export interface AnalysisResult {
+  progress_summary: string;
+  verdict: string;
+  verdict_reason: string;
+  scores: FiveScores;
+  next_questions: SuggestedQuestion[];
+  signals: RadarSignal[];
+  engine: string;
+  model: string;
+  latency_ms: number;
+}
+
+export interface ParsedResumeMeta {
+  name: string;
+  age: string;
+  tier: string;
+  role_tag: string;
+  summary: string;
+  focus_points: string[];
+  starter_questions: string[];
+  resume_text?: string | null;
+}
+
+export interface AsrEventPayload {
+  channel: string;
+  text: string;
+  ts: string;
 }
