@@ -1,0 +1,20 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# Secrets & local data
+.env
+.env.*
+*.key
+*.pem
+data/
+models/*.onnx
+*.wav
+*.mp3
+*.pdf
+
+# OS
+.DS_Store
+Thumbs.db
