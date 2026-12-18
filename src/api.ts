@@ -9,7 +9,9 @@ import type {
   AudioSlicePayload,
   Candidate,
   CliToolStatus,
+  ExportFormat,
   ParsedResumeMeta,
+  Position,
   RadarSignal,
   Rubric,
   VoiceprintSummary,
@@ -63,6 +65,119 @@ export async function resetConfig(): Promise<AppConfig> {
   if (isTauri()) return invoke<AppConfig>("cmd_reset_config");
   localStorage.removeItem("ic_config");
   return loadConfig();
+}
+
+export async function loadPositions(): Promise<Position[]> {
+  if (isTauri()) return invoke<Position[]>("cmd_load_positions");
+  const rub = await loadRubric();
+  return [
+    {
+      id: "pos-default",
+      title: rub.role_title,
+      created_at: "2026-12-19",
+      expanded: true,
+      rubric: rub,
+      candidates: [],
+    },
+  ];
+}
+
+export async function savePositions(positions: Position[]): Promise<void> {
+  if (isTauri()) await invoke("cmd_save_positions", { positions });
+}
+
+export async function createPosition(
+  title?: string,
+  rubric?: Rubric
+): Promise<Position> {
+  if (!isTauri()) throw new Error("请在桌面端新建岗位");
+  return invoke<Position>("cmd_create_position", {
+    title: title ?? null,
+    rubric: rubric ?? null,
+  });
+}
+
+export async function createCandidateInPosition(
+  positionId: string,
+  name: string,
+  age = "",
+  slot = "",
+  modeHint = "online"
+): Promise<Candidate> {
+  if (!isTauri()) throw new Error("请在桌面端新建候选人");
+  return invoke<Candidate>("cmd_create_candidate_in_position", {
+    positionId,
+    name,
+    age,
+    slot,
+    modeHint,
+  });
+}
+
+export async function pickAndImportResumePdfToPosition(
+  positionId: string
+): Promise<Candidate | null> {
+  if (!isTauri()) throw new Error("请在桌面端窗口中选择本地 PDF 简历");
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "PDF 简历", extensions: ["pdf"] }],
+  });
+  if (typeof selected === "string" && selected) {
+    return invoke<Candidate>("cmd_import_resume_pdf_to_position", {
+      positionId,
+      filePath: selected,
+    });
+  }
+  return null;
+}
+
+const FORMAT_META: Record<ExportFormat, { name: string; ext: string }> = {
+  md: { name: "Markdown 文档", ext: "md" },
+  docx: { name: "Word 文档", ext: "docx" },
+  xlsx: { name: "Excel 工作簿", ext: "xlsx" },
+  pdf: { name: "PDF 文档", ext: "pdf" },
+};
+
+export async function exportCandidateWithFormat(
+  candidate: Candidate,
+  rubric: Rubric,
+  format: ExportFormat
+): Promise<string | null> {
+  if (!isTauri()) throw new Error("请在桌面端导出文件");
+  const meta = FORMAT_META[format];
+  const safeName = candidate.name.replace(/[/\\:*?"<>|]/g, "_");
+  const target = await save({
+    defaultPath: `面试评估_${safeName}.${meta.ext}`,
+    filters: [{ name: meta.name, extensions: [meta.ext] }],
+  });
+  if (!target) return null;
+  await invoke("cmd_export_candidate_file", {
+    candidate,
+    rubric,
+    format,
+    outPath: target,
+  });
+  return target;
+}
+
+export async function exportPositionWithFormat(
+  position: Position,
+  format: ExportFormat
+): Promise<string | null> {
+  if (!isTauri()) throw new Error("请在桌面端导出文件");
+  const meta = FORMAT_META[format];
+  const safeTitle = position.title.replace(/[/\\:*?"<>|]/g, "_");
+  const target = await save({
+    defaultPath: `岗位总榜_${safeTitle}.${meta.ext}`,
+    filters: [{ name: meta.name, extensions: [meta.ext] }],
+  });
+  if (!target) return null;
+  await invoke("cmd_export_position_file", {
+    position,
+    format,
+    outPath: target,
+  });
+  return target;
 }
 
 export async function loadRubric(): Promise<Rubric> {

@@ -476,3 +476,203 @@ pub fn export_leaderboard_markdown(candidates: &[Candidate], rubric: &Rubric) ->
     }
     md
 }
+
+/// 岗位根节点：每个岗位拥有独立的 Rubric 标准与该岗位下的候选人/简历文件列表
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Position {
+    pub id: String,
+    pub title: String,
+    pub created_at: String,
+    #[serde(default = "default_true")]
+    pub expanded: bool,
+    pub rubric: Rubric,
+    pub candidates: Vec<Candidate>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn positions_path() -> Result<PathBuf, String> {
+    Ok(app_data_dir()?.join("positions.json"))
+}
+
+/// 加载岗位树；首次升级时自动迁移旧版 rubric.json + candidates.json，不丢数据
+pub fn load_positions() -> Result<Vec<Position>, String> {
+    let path = positions_path()?;
+    if path.is_file() {
+        let list: Vec<Position> = read_json_or_default(&path);
+        if !list.is_empty() {
+            return Ok(list);
+        }
+    }
+
+    let rubric = load_rubric().unwrap_or_default();
+    let candidates = load_candidates().unwrap_or_else(|_| demo_candidates());
+    let initial = vec![Position {
+        id: "pos-default".to_string(),
+        title: rubric.role_title.clone(),
+        created_at: Local::now().format("%Y-%m-%d").to_string(),
+        expanded: true,
+        rubric,
+        candidates,
+    }];
+    atomic_write_json(&path, &initial)?;
+    Ok(initial)
+}
+
+pub fn save_positions(positions: &[Position]) -> Result<(), String> {
+    atomic_write_json(&positions_path()?, &positions)
+}
+
+pub fn create_position(title: Option<&str>, rubric: Option<Rubric>) -> Result<Position, String> {
+    let mut r = rubric.unwrap_or_default();
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        r.role_title = t.to_string();
+    }
+    let pos = Position {
+        id: format!("pos-{}", &Uuid::new_v4().to_string()[..8]),
+        title: r.role_title.clone(),
+        created_at: Local::now().format("%Y-%m-%d").to_string(),
+        expanded: true,
+        rubric: r,
+        candidates: vec![],
+    };
+    let mut list = load_positions()?;
+    list.insert(0, pos.clone());
+    save_positions(&list)?;
+    Ok(pos)
+}
+
+pub fn create_candidate_in_position(
+    position_id: &str,
+    name: &str,
+    age: &str,
+    slot: &str,
+    mode_hint: &str,
+) -> Result<Candidate, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("候选人姓名不能为空".to_string());
+    }
+    let cand = Candidate {
+        id: format!("c-{}", &Uuid::new_v4().to_string()[..8]),
+        name: clean_name.chars().take(24).collect(),
+        age: age.trim().chars().take(16).collect(),
+        slot: if slot.trim().is_empty() {
+            Local::now().format("%m-%d %H:%M").to_string()
+        } else {
+            slot.trim().to_string()
+        },
+        mode_hint: if mode_hint == "offline" {
+            "offline".to_string()
+        } else {
+            "online".to_string()
+        },
+        tier: "B+".to_string(),
+        role_tag: "待面试评估".to_string(),
+        summary: "手动新建候选人，尚未上传简历 PDF。".to_string(),
+        verdict: "待面试".to_string(),
+        focus_points: vec![
+            "核查核心项目真实职责".to_string(),
+            "考察 AI 工具使用深度".to_string(),
+        ],
+        scores: FiveScores::default(),
+        next_questions: vec![SuggestedQuestion {
+            category: "开场抽检".to_string(),
+            question: "先简单介绍一下你最近一年做得最有成就感的一个项目，以及你在里面负责的核心部分。".to_string(),
+            why: "快速建立技术基准线".to_string(),
+            asked: false,
+        }],
+        signals: vec![],
+        utterances: vec![],
+        resume_text: String::new(),
+        resume_pdf: String::new(),
+        progress_summary: String::new(),
+        final_report: String::new(),
+        last_audio_path: String::new(),
+    };
+    let mut list = load_positions()?;
+    let target = list
+        .iter_mut()
+        .find(|p| p.id == position_id)
+        .ok_or_else(|| "未找到目标岗位节点".to_string())?;
+    target.expanded = true;
+    target.candidates.insert(0, cand.clone());
+    save_positions(&list)?;
+    Ok(cand)
+}
+
+pub fn import_resume_pdf_to_position(
+    position_id: &str,
+    file_path: &str,
+) -> Result<Candidate, String> {
+    let path = Path::new(file_path);
+    if !path.is_file() {
+        return Err("所选 PDF 文件不存在".to_string());
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("新候选人")
+        .to_string();
+
+    let extracted = if let Some(bin) = find_binary("pdftotext") {
+        Command::new(bin)
+            .args(["-layout", file_path, "-"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let cand = Candidate {
+        id: format!("c-{}", &Uuid::new_v4().to_string()[..8]),
+        name: stem.chars().take(24).collect(),
+        age: String::new(),
+        slot: Local::now().format("%m-%d %H:%M").to_string(),
+        mode_hint: "online".to_string(),
+        tier: "B+".to_string(),
+        role_tag: if extracted.is_empty() {
+            "扫描件 · 待视觉解析".to_string()
+        } else {
+            "已导入 · 待面评".to_string()
+        },
+        summary: if extracted.is_empty() {
+            "已导入 PDF（未检测到文本层，可在配置 AGY CLI 后一键视觉识别）。".to_string()
+        } else {
+            extracted.chars().take(120).collect()
+        },
+        verdict: "待面试".to_string(),
+        focus_points: vec![
+            "核查简历核心项目真实职责".to_string(),
+            "考察 AI 工具使用深度".to_string(),
+        ],
+        scores: FiveScores::default(),
+        next_questions: vec![SuggestedQuestion {
+            category: "开场抽检".to_string(),
+            question: "挑一个你简历里最有成就感的项目，讲讲你在里面亲手解决的最难的一个问题。".to_string(),
+            why: "快速建立技术基准线".to_string(),
+            asked: false,
+        }],
+        signals: vec![],
+        utterances: vec![],
+        resume_text: extracted,
+        resume_pdf: file_path.to_string(),
+        progress_summary: String::new(),
+        final_report: String::new(),
+        last_audio_path: String::new(),
+    };
+
+    let mut list = load_positions()?;
+    let target = list
+        .iter_mut()
+        .find(|p| p.id == position_id)
+        .ok_or_else(|| "未找到目标岗位节点".to_string())?;
+    target.expanded = true;
+    target.candidates.insert(0, cand.clone());
+    save_positions(&list)?;
+    Ok(cand)
+}

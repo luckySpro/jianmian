@@ -1,6 +1,6 @@
 [package]
 name = "interview-copilot-desktop"
-version = "0.3.0"
+version = "0.4.0"
 description = "Interview Copilot 跨平台实时面试副驾"
 authors = ["M&J Group <473276@qq.com>"]
 edition = "2021"
@@ -26,3 +26,4 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 base64 = "0.22"
+zip = { version = "2", default-features = false, features = ["deflate"] }

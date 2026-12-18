@@ -92,6 +92,17 @@ export interface Candidate {
   last_audio_path: string;
 }
 
+export type ExportFormat = "md" | "docx" | "xlsx" | "pdf";
+
+export interface Position {
+  id: string;
+  title: string;
+  created_at: string;
+  expanded: boolean;
+  rubric: Rubric;
+  candidates: Candidate[];
+}
+
 export interface AnalysisResult {
   progress_summary: string;
   verdict: string;

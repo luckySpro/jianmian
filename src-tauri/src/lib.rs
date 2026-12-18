@@ -3,6 +3,7 @@ mod cli_detect;
 mod config;
 mod domain;
 mod engine;
+mod export;
 mod storage;
 mod update;
 mod voiceprint;
@@ -11,7 +12,7 @@ use asr::AsrManager;
 use base64::Engine as _;
 use cli_detect::CliToolStatus;
 use config::AppConfig;
-use domain::{Candidate, RadarSignal, Rubric};
+use domain::{Candidate, Position, RadarSignal, Rubric};
 use engine::{AnalysisResult, ParsedResumeMeta};
 use std::fs;
 use tauri::{LogicalSize, Manager, Size, State};
@@ -36,6 +37,59 @@ fn cmd_save_config(cfg: AppConfig) -> Result<AppConfig, String> {
 #[tauri::command]
 fn cmd_reset_config() -> Result<AppConfig, String> {
     config::reset_config()
+}
+
+#[tauri::command]
+fn cmd_load_positions() -> Result<Vec<Position>, String> {
+    domain::load_positions()
+}
+
+#[tauri::command]
+fn cmd_save_positions(positions: Vec<Position>) -> Result<(), String> {
+    domain::save_positions(&positions)
+}
+
+#[tauri::command]
+fn cmd_create_position(title: Option<String>, rubric: Option<Rubric>) -> Result<Position, String> {
+    domain::create_position(title.as_deref(), rubric)
+}
+
+#[tauri::command]
+fn cmd_create_candidate_in_position(
+    position_id: String,
+    name: String,
+    age: String,
+    slot: String,
+    mode_hint: String,
+) -> Result<Candidate, String> {
+    domain::create_candidate_in_position(&position_id, &name, &age, &slot, &mode_hint)
+}
+
+#[tauri::command]
+fn cmd_import_resume_pdf_to_position(
+    position_id: String,
+    file_path: String,
+) -> Result<Candidate, String> {
+    domain::import_resume_pdf_to_position(&position_id, &file_path)
+}
+
+#[tauri::command]
+fn cmd_export_candidate_file(
+    candidate: Candidate,
+    rubric: Rubric,
+    format: String,
+    out_path: String,
+) -> Result<(), String> {
+    export::export_candidate_file(&candidate, &rubric, &format, &out_path)
+}
+
+#[tauri::command]
+fn cmd_export_position_file(
+    position: Position,
+    format: String,
+    out_path: String,
+) -> Result<(), String> {
+    export::export_position_file(&position, &format, &out_path)
 }
 
 #[tauri::command]
@@ -242,6 +296,13 @@ pub fn run() {
             cmd_load_config,
             cmd_save_config,
             cmd_reset_config,
+            cmd_load_positions,
+            cmd_save_positions,
+            cmd_create_position,
+            cmd_create_candidate_in_position,
+            cmd_import_resume_pdf_to_position,
+            cmd_export_candidate_file,
+            cmd_export_position_file,
             cmd_load_rubric,
             cmd_save_rubric,
             cmd_load_candidates,

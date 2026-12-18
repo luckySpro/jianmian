@@ -7,22 +7,21 @@ import {
   asrStart,
   asrStop,
   checkAgyAuth,
-  createCandidate,
+  createCandidateInPosition,
+  createPosition,
   detectLocalClis,
-  exportLeaderboardToFile,
-  exportMarkdownToFile,
+  exportCandidateWithFormat,
+  exportPositionWithFormat,
   generateFinalReport,
-  loadCandidates,
   loadConfig,
-  loadRubric,
+  loadPositions,
   parseJdToRubric,
   parseResumeAi,
-  pickAndImportResumePdf,
+  pickAndImportResumePdfToPosition,
   pickJdFile,
   resetConfig,
-  saveCandidates,
   saveConfig,
-  saveRubric,
+  savePositions,
   setHudMode,
   subscribeAsrEvents,
   testEngine,
@@ -31,7 +30,15 @@ import {
   vpList,
 } from "./api";
 import { PcmRecorder, recordVoiceprintSample } from "./audio";
-import type { AppConfig, Candidate, CliToolStatus, Rubric, VoiceprintSummary } from "./types";
+import type {
+  AppConfig,
+  Candidate,
+  CliToolStatus,
+  ExportFormat,
+  Position,
+  Rubric,
+  VoiceprintSummary,
+} from "./types";
 
 type TabId = "cockpit" | "leaderboard" | "rubric" | "settings";
 
@@ -59,6 +66,9 @@ const testResult = ref("");
 const reportModalOpen = ref(false);
 const resumeModalOpen = ref(false);
 const newCandModalOpen = ref(false);
+const newPosModalOpen = ref(false);
+const newPosTitle = ref("");
+const exportingFmt = ref<string>("");
 const newCandName = ref("");
 const newCandAge = ref("");
 const newCandSlot = ref("");
@@ -68,9 +78,9 @@ const jdPasteText = ref("");
 const jdPdfPath = ref<string | null>(null);
 const toast = ref("");
 
-const candidates = ref<Candidate[]>([]);
+const positions = ref<Position[]>([]);
+const selectedPosId = ref<string>("");
 const selectedId = ref<string>("");
-const rubric = ref<Rubric | null>(null);
 const rubricQuestionsText = ref("");
 const config = ref<AppConfig | null>(null);
 const cliTools = ref<CliToolStatus[]>([]);
@@ -83,20 +93,79 @@ let clockTimer: number | null = null;
 let autoTimer: number | null = null;
 let lastAnalyzedUttCount = 0;
 
-const filteredCandidates = computed(() => {
+const currentPos = computed(
+  () => positions.value.find((p) => p.id === selectedPosId.value) ?? positions.value[0] ?? null
+);
+
+const candidates = computed(() => currentPos.value?.candidates ?? []);
+const rubric = computed(() => currentPos.value?.rubric ?? null);
+
+function filteredForPos(pos: Position): Candidate[] {
   const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return candidates.value;
-  return candidates.value.filter(
+  if (!q) return pos.candidates;
+  return pos.candidates.filter(
     (c) =>
       c.name.toLowerCase().includes(q) ||
       c.role_tag.toLowerCase().includes(q) ||
       c.tier.toLowerCase().includes(q)
   );
-});
+}
 
 const currentCand = computed(
   () => candidates.value.find((c) => c.id === selectedId.value) ?? candidates.value[0] ?? null
 );
+
+async function persistAllPositions() {
+  await savePositions(positions.value);
+}
+
+function selectPosition(pos: Position, openRubric = false) {
+  selectedPosId.value = pos.id;
+  rubricQuestionsText.value = pos.rubric.custom_questions.join("\n");
+  if (!pos.candidates.some((c) => c.id === selectedId.value)) {
+    selectedId.value = pos.candidates[0]?.id ?? "";
+  }
+  if (openRubric) activeTab.value = "rubric";
+}
+
+function selectCandidateNode(pos: Position, cand: Candidate) {
+  selectedPosId.value = pos.id;
+  rubricQuestionsText.value = pos.rubric.custom_questions.join("\n");
+  selectedId.value = cand.id;
+  activeTab.value = "cockpit";
+}
+
+async function togglePositionExpand(pos: Position) {
+  pos.expanded = !pos.expanded;
+  await persistAllPositions();
+}
+
+async function handleCreatePosition() {
+  try {
+    const pos = await createPosition(newPosTitle.value || "新招聘岗位");
+    positions.value.unshift(pos);
+    selectPosition(pos, true);
+    newPosModalOpen.value = false;
+    newPosTitle.value = "";
+    showToast(`已新建岗位：${pos.title}`);
+  } catch (e) {
+    showToast(`新建岗位失败：${String(e)}`);
+  }
+}
+
+async function deletePositionNode(pos: Position) {
+  if (positions.value.length <= 1) {
+    showToast("至少需保留一个岗位节点");
+    return;
+  }
+  const idx = positions.value.findIndex((p) => p.id === pos.id);
+  if (idx !== -1) {
+    positions.value.splice(idx, 1);
+    await persistAllPositions();
+    if (positions.value[0]) selectPosition(positions.value[0]);
+    showToast(`已删除岗位：${pos.title}`);
+  }
+}
 
 const activeQuestion = computed(() => {
   const qs = currentCand.value?.next_questions ?? [];
@@ -258,7 +327,7 @@ async function stopListening() {
     const savedAudio = await asrStop();
     if (savedAudio && currentCand.value) {
       currentCand.value.last_audio_path = savedAudio;
-      await saveCandidates(candidates.value);
+      await persistAllPositions();
       showToast("已停止收听，录音已自动归档");
     } else {
       showToast("已停止收听");
@@ -285,7 +354,7 @@ async function runLiveAnalysis(silent = false) {
     }
     lastAnalyzedUttCount = c.utterances.length;
     analysisMeta.value = `${res.engine} · ${res.latency_ms}ms`;
-    await saveCandidates(candidates.value);
+    await persistAllPositions();
     if (!silent) showToast(`已刷新追问与评分（${res.latency_ms}ms）`);
   } catch (e) {
     if (!silent) showToast(`分析失败：${String(e)}`);
@@ -315,7 +384,7 @@ async function runParseResumeAi() {
         asked: false,
       }));
     }
-    await saveCandidates(candidates.value);
+    await persistAllPositions();
     showToast(`AI 简历解析完成：${c.name}（${c.tier}）`);
   } catch (e) {
     showToast(`简历解析失败：${String(e)}`);
@@ -330,7 +399,7 @@ async function runGenerateReport() {
   try {
     const md = await generateFinalReport(config.value, currentCand.value, rubric.value);
     currentCand.value.final_report = md;
-    await saveCandidates(candidates.value);
+    await persistAllPositions();
     reportModalOpen.value = true;
     showToast("6 节结构化终评报告已生成");
   } catch (e) {
@@ -355,7 +424,7 @@ async function runAudioCalibration() {
     );
     if (sigs.length) {
       currentCand.value.signals = [...sigs, ...currentCand.value.signals].slice(0, 16);
-      await saveCandidates(candidates.value);
+      await persistAllPositions();
       showToast(`原声精听完成，新增 ${sigs.length} 条校准信号`);
     } else {
       showToast("原声精听完成，未发现明显异常");
@@ -421,31 +490,35 @@ async function handleResetConfig() {
 }
 
 async function handleSaveRubric() {
-  if (!rubric.value) return;
-  rubric.value.custom_questions = rubricQuestionsText.value
+  if (!currentPos.value) return;
+  currentPos.value.rubric.custom_questions = rubricQuestionsText.value
     .split("\n")
     .map((s) => s.trim())
     .filter(Boolean);
-  rubric.value = await saveRubric(rubric.value);
-  showToast("岗位标准 Rubric 已保存");
+  currentPos.value.title = currentPos.value.rubric.role_title.trim() || currentPos.value.title;
+  await persistAllPositions();
+  showToast(`已保存岗位标准：${currentPos.value.title}`);
 }
 
 async function handleCreateCandidate() {
+  if (!currentPos.value) return;
   try {
-    const added = await createCandidate(
+    const added = await createCandidateInPosition(
+      currentPos.value.id,
       newCandName.value,
       newCandAge.value,
       newCandSlot.value,
       newCandMode.value
     );
-    candidates.value.unshift(added);
+    currentPos.value.expanded = true;
+    currentPos.value.candidates.unshift(added);
     selectedId.value = added.id;
     activeTab.value = "cockpit";
     newCandModalOpen.value = false;
     newCandName.value = "";
     newCandAge.value = "";
     newCandSlot.value = "";
-    showToast(`已新建候选人：${added.name}`);
+    showToast(`已在「${currentPos.value.title}」新建候选人：${added.name}`);
   } catch (e) {
     showToast(`新建失败：${String(e)}`);
   }
@@ -455,12 +528,14 @@ async function handlePickJdFile() {
   try {
     const res = await pickJdFile();
     if (!res) return;
-    if (res.path.toLowerCase().endsWith(".json")) {
+    if (res.path.toLowerCase().endsWith(".json") && currentPos.value) {
       const parsed = JSON.parse(res.text) as Rubric;
       if (parsed.role_title && Array.isArray(parsed.custom_questions)) {
-        rubric.value = parsed;
+        currentPos.value.rubric = parsed;
+        currentPos.value.title = parsed.role_title;
         rubricQuestionsText.value = parsed.custom_questions.join("\n");
-        showToast("已导入 Rubric JSON 配置，请点击保存");
+        await persistAllPositions();
+        showToast("已导入 Rubric JSON 配置并保存");
         return;
       }
     }
@@ -477,14 +552,15 @@ async function handlePickJdFile() {
 }
 
 async function handleParseJd() {
-  if (!config.value || parsingJd.value) return;
+  if (!config.value || !currentPos.value || parsingJd.value) return;
   parsingJd.value = true;
   try {
     const parsed = await parseJdToRubric(config.value, jdPasteText.value, jdPdfPath.value);
-    rubric.value = parsed;
+    currentPos.value.rubric = parsed;
+    currentPos.value.title = parsed.role_title;
     rubricQuestionsText.value = parsed.custom_questions.join("\n");
-    await saveRubric(parsed);
-    showToast(`已自动拆解并保存岗位标准：${parsed.role_title}`);
+    await persistAllPositions();
+    showToast(`已自动拆解并更新岗位标准：${parsed.role_title}`);
   } catch (e) {
     showToast(`拆解 JD 失败：${String(e)}`);
   } finally {
@@ -492,14 +568,29 @@ async function handleParseJd() {
   }
 }
 
-async function handleExportLeaderboard() {
-  if (!rubric.value) return;
+async function handleExportCandidate(format: ExportFormat) {
+  if (!currentCand.value || !rubric.value || exportingFmt.value) return;
+  exportingFmt.value = format;
   try {
-    const res = await exportLeaderboardToFile(candidates.value, rubric.value);
-    if (res === "clipboard") showToast("横向对比总榜已复制到剪贴板");
-    else if (res) showToast(`总榜已保存到：${res}`);
+    const saved = await exportCandidateWithFormat(currentCand.value, rubric.value, format);
+    if (saved) showToast(`已导出 ${format.toUpperCase()}：${saved}`);
   } catch (e) {
-    showToast(`导出失败：${String(e)}`);
+    showToast(`导出 ${format.toUpperCase()} 失败：${String(e)}`);
+  } finally {
+    exportingFmt.value = "";
+  }
+}
+
+async function handleExportPosition(format: ExportFormat) {
+  if (!currentPos.value || exportingFmt.value) return;
+  exportingFmt.value = format;
+  try {
+    const saved = await exportPositionWithFormat(currentPos.value, format);
+    if (saved) showToast(`已导出岗位总榜 ${format.toUpperCase()}：${saved}`);
+  } catch (e) {
+    showToast(`导出岗位总榜失败：${String(e)}`);
+  } finally {
+    exportingFmt.value = "";
   }
 }
 
@@ -521,22 +612,24 @@ async function clearCurrentUtterances() {
   currentCand.value.utterances = [];
   currentCand.value.signals = [];
   currentCand.value.progress_summary = "";
-  await saveCandidates(candidates.value);
+  await persistAllPositions();
   showToast("已清空当前候选人的对话记录");
 }
 
 async function persistScoreEdit() {
-  await saveCandidates(candidates.value);
+  await persistAllPositions();
 }
 
-async function handleImportPdf() {
+async function handleImportPdf(targetPos?: Position) {
+  const pos = targetPos ?? currentPos.value;
+  if (!pos) return;
   try {
-    const added = await pickAndImportResumePdf();
+    const added = await pickAndImportResumePdfToPosition(pos.id);
     if (added) {
-      candidates.value.unshift(added);
-      selectedId.value = added.id;
-      activeTab.value = "cockpit";
-      showToast(`已导入：${added.name}，正在尝试 AI 解析手卡…`);
+      pos.expanded = true;
+      pos.candidates.unshift(added);
+      selectCandidateNode(pos, added);
+      showToast(`已上传至「${pos.title}」：${added.name}，正在尝试 AI 解析手卡…`);
       await runParseResumeAi();
     }
   } catch (e) {
@@ -545,12 +638,12 @@ async function handleImportPdf() {
 }
 
 async function deleteCurrentCandidate() {
-  if (!currentCand.value) return;
-  const idx = candidates.value.findIndex((c) => c.id === currentCand.value?.id);
+  if (!currentPos.value || !currentCand.value) return;
+  const idx = currentPos.value.candidates.findIndex((c) => c.id === currentCand.value?.id);
   if (idx !== -1) {
-    const removed = candidates.value.splice(idx, 1)[0];
-    selectedId.value = candidates.value[0]?.id ?? "";
-    await saveCandidates(candidates.value);
+    const removed = currentPos.value.candidates.splice(idx, 1)[0];
+    selectedId.value = currentPos.value.candidates[0]?.id ?? "";
+    await persistAllPositions();
     showToast(`已移除候选人：${removed.name}`);
   }
 }
@@ -558,7 +651,7 @@ async function deleteCurrentCandidate() {
 async function markAsked() {
   if (!activeQuestion.value) return;
   activeQuestion.value.asked = true;
-  await saveCandidates(candidates.value);
+  await persistAllPositions();
 }
 
 async function toggleRole(uttId: string) {
@@ -566,7 +659,7 @@ async function toggleRole(uttId: string) {
   const u = currentCand.value.utterances.find((x) => x.id === uttId);
   if (u) {
     u.role = u.role === "interviewer" ? "candidate" : "interviewer";
-    await saveCandidates(candidates.value);
+    await persistAllPositions();
   }
 }
 
@@ -575,7 +668,7 @@ async function swapAllRoles() {
   for (const u of currentCand.value.utterances) {
     u.role = u.role === "interviewer" ? "candidate" : "interviewer";
   }
-  await saveCandidates(candidates.value);
+  await persistAllPositions();
   showToast("已互换整场面试官与候选人角色标签");
 }
 
@@ -589,21 +682,7 @@ async function appendManualUtterance() {
     ts: now,
   });
   newNoteText.value = "";
-  await saveCandidates(candidates.value);
-}
-
-async function handleExportMd() {
-  if (!currentCand.value) return;
-  try {
-    const res = await exportMarkdownToFile(currentCand.value);
-    if (res === "clipboard") {
-      showToast("Markdown 面试纪要已复制到剪贴板");
-    } else if (res) {
-      showToast(`已保存 Markdown 纪要到：${res}`);
-    }
-  } catch (e) {
-    showToast(`导出失败：${String(e)}`);
-  }
+  await persistAllPositions();
 }
 
 async function copyReport() {
@@ -613,19 +692,18 @@ async function copyReport() {
 }
 
 onMounted(async () => {
-  const [cfg, rub, cands, clis, vps] = await Promise.all([
+  const [cfg, posList, clis, vps] = await Promise.all([
     loadConfig(),
-    loadRubric(),
-    loadCandidates(),
+    loadPositions(),
     detectLocalClis(),
     vpList(),
   ]);
   config.value = cfg;
   applyTheme(cfg.theme);
-  rubric.value = rub;
-  rubricQuestionsText.value = rub.custom_questions.join("\n");
-  candidates.value = cands;
-  selectedId.value = cands[0]?.id ?? "";
+  positions.value = posList;
+  if (posList[0]) {
+    selectPosition(posList[0]);
+  }
   cliTools.value = clis;
   voiceprints.value = vps;
 
@@ -647,17 +725,20 @@ onMounted(async () => {
         ts: p.ts,
         audio_note: note,
       });
-      await saveCandidates(candidates.value);
+      await persistAllPositions();
     },
     onStatus: (p) => {
       asrStatusMsg.value = p.message;
     },
     onAudioSlice: async (p) => {
-      const target = candidates.value.find((c) => c.id === p.candidate_id);
-      if (target && p.signals.length) {
-        target.signals = [...p.signals, ...target.signals].slice(0, 24);
-        await saveCandidates(candidates.value);
-        showToast(`原声对照复核完成（第 ${p.chunk_index} 段，新增 ${p.signals.length} 条）`);
+      for (const pos of positions.value) {
+        const target = pos.candidates.find((c) => c.id === p.candidate_id);
+        if (target && p.signals.length) {
+          target.signals = [...p.signals, ...target.signals].slice(0, 24);
+          await persistAllPositions();
+          showToast(`原声对照复核完成（第 ${p.chunk_index} 段，新增 ${p.signals.length} 条）`);
+          break;
+        }
       }
     },
     onError: (msg) => {
@@ -720,30 +801,57 @@ onBeforeUnmount(() => {
     <aside class="sidebar">
       <div class="brand-row">
         <span class="brand-title">Interview Copilot</span>
-        <span class="brand-ver">v0.3.0</span>
+        <span class="brand-ver">v0.4.0</span>
       </div>
 
-      <div class="nav-group-label">今日候选人 ({{ candidates.length }})</div>
-      <input v-model="searchQuery" class="side-search" placeholder="搜索姓名或标签…" />
-      <div class="cand-list">
-        <div
-          v-for="c in filteredCandidates"
-          :key="c.id"
-          class="nav-item"
-          :class="{ active: activeTab === 'cockpit' && currentCand?.id === c.id }"
-          @click="selectedId = c.id; activeTab = 'cockpit'"
-        >
-          <span class="truncate">{{ c.name }}</span>
-          <span class="tier-pill num">{{ c.tier }}</span>
+      <div class="tree-head">
+        <span class="nav-group-label" style="padding:0;">岗位树 ({{ positions.length }})</span>
+        <button class="btn-tiny" @click="newPosModalOpen = true">+ 新建岗位</button>
+      </div>
+      <input v-model="searchQuery" class="side-search" placeholder="搜索候选人姓名或标签…" />
+
+      <div class="tree-list">
+        <div v-for="pos in positions" :key="pos.id" class="tree-node">
+          <div
+            class="tree-pos-row"
+            :class="{ active: currentPos?.id === pos.id }"
+            @click="selectPosition(pos)"
+          >
+            <button class="tree-toggle" @click.stop="togglePositionExpand(pos)">
+              {{ pos.expanded ? "▾" : "▸" }}
+            </button>
+            <span class="truncate tree-pos-title" :title="pos.title">{{ pos.title }}</span>
+            <span class="tree-pos-actions">
+              <button class="tree-icon" title="上传简历 PDF 到此岗位" @click.stop="handleImportPdf(pos)">+</button>
+              <button class="tree-icon" title="编辑此岗位标准 Rubric / JD" @click.stop="selectPosition(pos, true)">标准</button>
+            </span>
+          </div>
+
+          <div v-if="pos.expanded" class="tree-children">
+            <div v-if="!filteredForPos(pos).length" class="tree-empty">
+              暂无简历，点上方「+」上传
+            </div>
+            <div
+              v-for="c in filteredForPos(pos)"
+              :key="c.id"
+              class="tree-child"
+              :class="{ active: activeTab === 'cockpit' && currentPos?.id === pos.id && currentCand?.id === c.id }"
+              @click="selectCandidateNode(pos, c)"
+            >
+              <span class="truncate">{{ c.resume_pdf ? "📄 " : "" }}{{ c.name }}</span>
+              <span class="tier-pill num">{{ c.tier }}</span>
+            </div>
+          </div>
         </div>
       </div>
 
-      <div class="nav-group-label" style="margin-top: 14px;">工作区</div>
+      <div class="nav-group-label" style="margin-top: 10px;">工作区</div>
       <div class="nav-item" :class="{ active: activeTab === 'leaderboard' }" @click="activeTab = 'leaderboard'">
-        <span>横向对比总榜</span>
+        <span>当前岗位总榜</span>
+        <span class="cli-count num">{{ candidates.length }}</span>
       </div>
       <div class="nav-item" :class="{ active: activeTab === 'rubric' }" @click="activeTab = 'rubric'">
-        <span>岗位标准 Rubric</span>
+        <span>岗位标准 / JD</span>
       </div>
       <div class="nav-item" :class="{ active: activeTab === 'settings' }" @click="activeTab = 'settings'">
         <span>模型与本地 CLI</span>
@@ -767,8 +875,8 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="foot-row">
-          <button class="btn-dashed" @click="newCandModalOpen = true">+ 新建</button>
-          <button class="btn-dashed" @click="handleImportPdf">+ 导入 PDF</button>
+          <button class="btn-dashed" @click="newCandModalOpen = true">+ 新建人选</button>
+          <button class="btn-dashed" @click="handleImportPdf()">+ 上传简历</button>
         </div>
         <div class="foot-row">
           <button class="btn-mini" @click="toggleHud">伴随浮窗</button>
@@ -804,7 +912,12 @@ onBeforeUnmount(() => {
             <button class="btn-mini" :disabled="generatingReport" @click="runGenerateReport">
               {{ generatingReport ? "生成中…" : "终评" }}
             </button>
-            <button class="btn-mini" @click="handleExportMd">导出 MD</button>
+            <div class="export-group" title="按不同格式导出单人评估报告">
+              <button :disabled="!!exportingFmt" @click="handleExportCandidate('docx')">Word</button>
+              <button :disabled="!!exportingFmt" @click="handleExportCandidate('xlsx')">Excel</button>
+              <button :disabled="!!exportingFmt" @click="handleExportCandidate('pdf')">PDF</button>
+              <button :disabled="!!exportingFmt" @click="handleExportCandidate('md')">MD</button>
+            </div>
           </div>
         </header>
 
@@ -947,14 +1060,30 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
+      <!-- 视图 1 空态：当前岗位尚未上传简历 -->
+      <section v-else-if="activeTab === 'cockpit' && !currentCand && currentPos" class="page-pad">
+        <h2 class="page-h2">{{ currentPos.title }}</h2>
+        <p class="muted-sm" style="margin-bottom:18px;">该岗位下还没有上传简历或候选人，点击下方按钮立即开始。</p>
+        <div style="display:flex;gap:10px;">
+          <button class="btn-primary-sm" @click="handleImportPdf(currentPos)">+ 上传 PDF 简历到此岗位</button>
+          <button class="btn-mini" @click="newCandModalOpen = true">+ 新建空白候选人</button>
+          <button class="btn-mini" @click="activeTab = 'rubric'">编辑岗位标准 / 粘贴 JD</button>
+        </div>
+      </section>
+
       <!-- 视图 2：横向对比总榜 -->
-      <section v-else-if="activeTab === 'leaderboard'" class="page-pad">
+      <section v-else-if="activeTab === 'leaderboard' && currentPos" class="page-pad">
         <div class="page-head-row">
           <div>
-            <h2 class="page-h2">候选人横向对比总榜</h2>
-            <p class="muted-sm">按五维评分实时汇总，点击任意行直接进入面试驾驶舱。</p>
+            <h2 class="page-h2">横向对比总榜 · {{ currentPos.title }}</h2>
+            <p class="muted-sm">仅汇总当前岗位下的 {{ candidates.length }} 位候选人，支持按格式导出移交下一环。</p>
           </div>
-          <button class="btn-primary-sm" @click="handleExportLeaderboard">导出汇总对比报告 (.md)</button>
+          <div class="export-group">
+            <button :disabled="!!exportingFmt" @click="handleExportPosition('docx')">导出 Word</button>
+            <button :disabled="!!exportingFmt" @click="handleExportPosition('xlsx')">导出 Excel</button>
+            <button :disabled="!!exportingFmt" @click="handleExportPosition('pdf')">导出 PDF</button>
+            <button :disabled="!!exportingFmt" @click="handleExportPosition('md')">导出 MD</button>
+          </div>
         </div>
         <div class="table-box">
           <table class="num">
@@ -982,10 +1111,13 @@ onBeforeUnmount(() => {
       <section v-else-if="activeTab === 'rubric' && rubric" class="page-pad">
         <div class="page-head-row">
           <div>
-            <h2 class="page-h2">通用岗位标准（Rubric）</h2>
-            <p class="muted-sm">支持直接粘贴 JD 或导入岗位文件（TXT/MD/PDF/JSON），AI 自动拆解并注入简历解析与实时追问。</p>
+            <h2 class="page-h2">岗位标准（Rubric）· {{ currentPos?.title }}</h2>
+            <p class="muted-sm">支持直接粘贴 JD 或导入岗位文件（TXT/MD/PDF/JSON），AI 自动拆解并绑定到当前岗位节点。</p>
           </div>
-          <button class="btn-primary-sm" @click="handleSaveRubric">保存岗位标准</button>
+          <div style="display:flex;gap:8px;">
+            <button v-if="currentPos && positions.length > 1" class="btn-mini" @click="deletePositionNode(currentPos)">删除此岗位</button>
+            <button class="btn-primary-sm" @click="handleSaveRubric">保存岗位标准</button>
+          </div>
         </div>
 
         <!-- 导入 / 粘贴岗位需求快速生成 -->
@@ -1165,14 +1297,37 @@ onBeforeUnmount(() => {
     </div>
   </div>
 
+  <!-- 新建岗位弹窗 -->
+  <div v-if="newPosModalOpen" class="modal-mask" @click.self="newPosModalOpen = false">
+    <div class="modal-box" style="max-width:440px;">
+      <div class="modal-head">
+        <b>新建招聘岗位（树根节点）</b>
+        <button class="btn-mini" @click="newPosModalOpen = false">取消</button>
+      </div>
+      <div style="padding:18px;display:flex;flex-direction:column;gap:12px;">
+        <label class="field">
+          <span>岗位名称</span>
+          <input v-model="newPosTitle" placeholder="例如：高级前端工程师 / AI 架构师" @keyup.enter="handleCreatePosition" />
+        </label>
+        <p class="muted-xs">创建后可直接粘贴 JD 或导入岗位文件，AI 自动拆解该岗位专属面试标准。</p>
+        <button class="btn-primary-sm" style="padding:9px;" @click="handleCreatePosition">创建岗位</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 终评报告弹窗 -->
   <div v-if="reportModalOpen && currentCand" class="modal-mask" @click.self="reportModalOpen = false">
     <div class="modal-box">
       <div class="modal-head">
         <b>终评报告 · {{ currentCand.name }}</b>
-        <div style="display:flex;gap:8px;">
+        <div style="display:flex;gap:8px;align-items:center;">
           <button class="btn-mini" @click="copyReport">复制</button>
-          <button class="btn-primary-sm" @click="handleExportMd">保存为 .md</button>
+          <div class="export-group">
+            <button :disabled="!!exportingFmt" @click="handleExportCandidate('docx')">Word</button>
+            <button :disabled="!!exportingFmt" @click="handleExportCandidate('xlsx')">Excel</button>
+            <button :disabled="!!exportingFmt" @click="handleExportCandidate('pdf')">PDF</button>
+            <button :disabled="!!exportingFmt" @click="handleExportCandidate('md')">MD</button>
+          </div>
           <button class="btn-mini" @click="reportModalOpen = false">关闭</button>
         </div>
       </div>
@@ -1394,6 +1549,51 @@ th { color: var(--text-3); font-size: 12px; }
   position: fixed; bottom: 20px; right: 24px; background: var(--text-1); color: var(--surface);
   padding: 9px 16px; border-radius: 10px; font-size: 12.5px; font-weight: 500; box-shadow: var(--shadow-card); z-index: 70;
 }
+.tree-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 4px 6px 8px; }
+.btn-tiny {
+  border: 1px solid var(--border); background: var(--surface); color: var(--brand);
+  font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px; cursor: pointer;
+}
+.tree-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; min-height: 0; }
+.tree-node { display: flex; flex-direction: column; gap: 2px; }
+.tree-pos-row {
+  display: flex; align-items: center; gap: 4px; padding: 6px 6px; border-radius: 8px;
+  cursor: pointer; color: var(--text-1); font-size: 12.5px; font-weight: 600;
+}
+.tree-pos-row:hover { background: var(--border); }
+.tree-pos-row.active { background: var(--surface); box-shadow: var(--shadow-card); }
+.tree-toggle {
+  border: none; background: transparent; color: var(--text-3); cursor: pointer;
+  width: 16px; font-size: 12px; flex-shrink: 0;
+}
+.tree-pos-title { flex: 1; min-width: 0; }
+.tree-pos-actions { display: inline-flex; gap: 3px; flex-shrink: 0; }
+.tree-icon {
+  border: 1px solid var(--border); background: var(--bg); color: var(--text-2);
+  font-size: 10.5px; padding: 1px 5px; border-radius: 5px; cursor: pointer;
+}
+.tree-icon:hover { color: var(--brand); border-color: var(--brand); }
+.tree-children {
+  margin-left: 14px; padding-left: 8px; border-left: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.tree-child {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 6px 8px; border-radius: 7px; font-size: 12.5px; color: var(--text-2); cursor: pointer;
+}
+.tree-child:hover { background: var(--border); color: var(--text-1); }
+.tree-child.active { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+.tree-empty { font-size: 11.5px; color: var(--text-3); padding: 4px 8px; }
+.export-group {
+  display: inline-flex; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 8px; padding: 2px; gap: 2px;
+}
+.export-group button {
+  border: none; background: transparent; color: var(--text-1); font-size: 11.5px; font-weight: 600;
+  padding: 4px 8px; border-radius: 6px; cursor: pointer;
+}
+.export-group button:hover:not(:disabled) { background: var(--brand-soft); color: var(--brand); }
+.export-group button:disabled { opacity: 0.5; cursor: not-allowed; }
 .side-search {
   width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
   padding: 6px 9px; color: var(--text-1); font-size: 12px; outline: none; margin-bottom: 6px;
