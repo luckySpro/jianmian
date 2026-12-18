@@ -5,8 +5,10 @@ mod domain;
 mod engine;
 mod storage;
 mod update;
+mod voiceprint;
 
 use asr::AsrManager;
+use base64::Engine as _;
 use cli_detect::CliToolStatus;
 use config::AppConfig;
 use domain::{Candidate, RadarSignal, Rubric};
@@ -14,6 +16,7 @@ use engine::{AnalysisResult, ParsedResumeMeta};
 use std::fs;
 use tauri::{LogicalSize, Manager, Size, State};
 use update::{UpdatePolicy, UpdateState};
+use voiceprint::VoiceprintSummary;
 
 #[tauri::command]
 fn cmd_detect_local_clis() -> Vec<CliToolStatus> {
@@ -123,22 +126,41 @@ async fn cmd_analyze_audio_file(
 }
 
 #[tauri::command]
+fn cmd_vp_list() -> Result<Vec<VoiceprintSummary>, String> {
+    voiceprint::list_summaries()
+}
+
+#[tauri::command]
+fn cmd_vp_enroll(label: String, pcm_base64: String) -> Result<VoiceprintSummary, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(pcm_base64)
+        .map_err(|e| format!("解码声纹录音失败: {e}"))?;
+    voiceprint::enroll_from_pcm(&label, &bytes)
+}
+
+#[tauri::command]
+fn cmd_vp_clear() -> Result<(), String> {
+    voiceprint::clear_profiles()
+}
+
+#[tauri::command]
 async fn cmd_asr_start(
     app: tauri::AppHandle,
     state: State<'_, AsrManager>,
     cfg: AppConfig,
     candidate_id: String,
-    channel: String,
-) -> Result<String, String> {
-    state.start(app, &cfg, &candidate_id, &channel).await
+    mode: String,
+) -> Result<(), String> {
+    state.start_mode(app, &cfg, &candidate_id, &mode).await
 }
 
 #[tauri::command]
 async fn cmd_asr_push_audio(
     state: State<'_, AsrManager>,
+    channel: String,
     pcm_base64: String,
 ) -> Result<(), String> {
-    state.push_pcm_base64(&pcm_base64).await
+    state.push_pcm_base64(&channel, &pcm_base64).await
 }
 
 #[tauri::command]
@@ -146,7 +168,7 @@ async fn cmd_asr_stop(
     app: tauri::AppHandle,
     state: State<'_, AsrManager>,
 ) -> Result<Option<String>, String> {
-    state.stop(app).await
+    state.stop_all(app).await
 }
 
 /// 一键切换「完整工作台」与「伴随浮窗（HUD）」模式
@@ -195,6 +217,9 @@ pub fn run() {
             cmd_parse_resume_ai,
             cmd_generate_final_report,
             cmd_analyze_audio_file,
+            cmd_vp_list,
+            cmd_vp_enroll,
+            cmd_vp_clear,
             cmd_asr_start,
             cmd_asr_push_audio,
             cmd_asr_stop,

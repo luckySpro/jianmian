@@ -21,9 +21,12 @@ import {
   setHudMode,
   subscribeAsrEvents,
   testEngine,
+  vpClear,
+  vpEnroll,
+  vpList,
 } from "./api";
-import { PcmRecorder } from "./audio";
-import type { AppConfig, Candidate, CliToolStatus, Rubric } from "./types";
+import { PcmRecorder, recordVoiceprintSample } from "./audio";
+import type { AppConfig, Candidate, CliToolStatus, Rubric, VoiceprintSummary } from "./types";
 
 type TabId = "cockpit" | "leaderboard" | "rubric" | "settings";
 
@@ -33,8 +36,10 @@ const listening = ref(false);
 const audioLevel = ref(0);
 const elapsedSec = ref(0);
 const partialText = ref("");
-const defaultSpeakerRole = ref<"candidate" | "interviewer">("candidate");
+const audioMode = ref<"single" | "dual">("single");
 const autoAnalyze = ref(true);
+const voiceprints = ref<VoiceprintSummary[]>([]);
+const enrollingRemain = ref(0);
 
 const analyzing = ref(false);
 const parsingResume = ref(false);
@@ -55,7 +60,8 @@ const config = ref<AppConfig | null>(null);
 const cliTools = ref<CliToolStatus[]>([]);
 const newNoteText = ref("");
 
-const recorder = new PcmRecorder();
+const micRecorder = new PcmRecorder();
+const displayRecorder = new PcmRecorder();
 let unlisteners: Array<() => void> = [];
 let clockTimer: number | null = null;
 let autoTimer: number | null = null;
@@ -123,18 +129,55 @@ async function toggleListening() {
   }
 }
 
+async function enrollVoiceprint() {
+  if (enrollingRemain.value > 0 || listening.value) return;
+  try {
+    showToast("请对准麦克风自然朗读一句话（共 5 秒）…");
+    const b64 = await recordVoiceprintSample(5, (rem) => {
+      enrollingRemain.value = rem;
+    });
+    enrollingRemain.value = 0;
+    const saved = await vpEnroll("面试官", b64);
+    voiceprints.value.push(saved);
+    showToast(`面试官声纹已录入：${saved.label}`);
+  } catch (e) {
+    enrollingRemain.value = 0;
+    showToast(`声纹录入失败：${String(e)}`);
+  }
+}
+
+async function clearVoiceprints() {
+  await vpClear();
+  voiceprints.value = [];
+  showToast("已清空已录入声纹（将使用在线盲聚类区分说话人）");
+}
+
 async function startListening() {
   if (!config.value || !currentCand.value) return;
   try {
-    await asrStart(config.value, currentCand.value.id, defaultSpeakerRole.value);
-    await recorder.start(
-      (b64) => {
-        asrPushAudio(b64).catch(() => {});
-      },
-      (lvl) => {
-        audioLevel.value = lvl;
-      }
-    );
+    if (audioMode.value === "dual") {
+      await displayRecorder.startDisplayAudio((b64) => {
+        asrPushAudio("candidate", b64).catch(() => {});
+      });
+      await micRecorder.startMic(
+        (b64) => {
+          asrPushAudio("interviewer", b64).catch(() => {});
+        },
+        (lvl) => {
+          audioLevel.value = lvl;
+        }
+      );
+    } else {
+      await micRecorder.startMic(
+        (b64) => {
+          asrPushAudio("single", b64).catch(() => {});
+        },
+        (lvl) => {
+          audioLevel.value = lvl;
+        }
+      );
+    }
+    await asrStart(config.value, currentCand.value.id, audioMode.value);
     listening.value = true;
     elapsedSec.value = 0;
     partialText.value = "";
@@ -154,9 +197,16 @@ async function startListening() {
         runLiveAnalysis(true);
       }
     }, intervalMs);
-    showToast("已开始实时收听与百炼流式转写");
+    showToast(
+      audioMode.value === "dual"
+        ? "已启动线上双轨（麦=面试官 / 共享音频=候选人）"
+        : voiceprints.value.length
+        ? "已启动单麦声纹识别（匹配已录面试官声纹）"
+        : "已启动单麦盲聚类（未录声纹，自动区分双人）"
+    );
   } catch (e) {
-    recorder.stop();
+    micRecorder.stop();
+    displayRecorder.stop();
     await asrStop().catch(() => {});
     listening.value = false;
     showToast(`启动收听失败：${String(e)}`);
@@ -164,7 +214,8 @@ async function startListening() {
 }
 
 async function stopListening() {
-  recorder.stop();
+  micRecorder.stop();
+  displayRecorder.stop();
   listening.value = false;
   audioLevel.value = 0;
   partialText.value = "";
@@ -407,7 +458,7 @@ async function appendManualUtterance() {
   const now = new Date().toTimeString().slice(0, 8);
   currentCand.value.utterances.push({
     id: `u-${Date.now()}`,
-    role: defaultSpeakerRole.value,
+    role: "candidate",
     text: newNoteText.value.trim(),
     ts: now,
   });
@@ -436,11 +487,12 @@ async function copyReport() {
 }
 
 onMounted(async () => {
-  const [cfg, rub, cands, clis] = await Promise.all([
+  const [cfg, rub, cands, clis, vps] = await Promise.all([
     loadConfig(),
     loadRubric(),
     loadCandidates(),
     detectLocalClis(),
+    vpList(),
   ]);
   config.value = cfg;
   applyTheme(cfg.theme);
@@ -449,6 +501,7 @@ onMounted(async () => {
   candidates.value = cands;
   selectedId.value = cands[0]?.id ?? "";
   cliTools.value = clis;
+  voiceprints.value = vps;
 
   unlisteners = await subscribeAsrEvents({
     onPartial: (p) => {
@@ -457,11 +510,16 @@ onMounted(async () => {
     onFinal: async (p) => {
       partialText.value = "";
       if (!currentCand.value || !p.text.trim()) return;
+      let note: string | null = null;
+      if (p.source === "dual_track") note = "双轨";
+      else if (p.source === "voiceprint") note = `声纹 ${p.similarity.toFixed(2)}`;
+      else if (p.source === "cluster") note = `聚类 ${p.similarity.toFixed(2)}`;
       currentCand.value.utterances.push({
         id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        role: defaultSpeakerRole.value,
+        role: p.role === "interviewer" ? "interviewer" : "candidate",
         text: p.text.trim(),
         ts: p.ts,
+        audio_note: note,
       });
       await saveCandidates(candidates.value);
     },
@@ -525,7 +583,7 @@ onBeforeUnmount(() => {
     <aside class="sidebar">
       <div class="brand-row">
         <span class="brand-title">Interview Copilot</span>
-        <span class="brand-ver">v0.2</span>
+        <span class="brand-ver">v0.2.1</span>
       </div>
 
       <div class="nav-group-label">今日候选人 ({{ candidates.length }})</div>
@@ -555,6 +613,21 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="sidebar-foot">
+        <div class="vp-box">
+          <div class="vp-head">
+            <span>面试官声纹</span>
+            <span class="vp-tag" :class="{ on: voiceprints.length > 0 }">
+              {{ voiceprints.length ? `已录 ${voiceprints.length} 个` : "未录（盲聚类）" }}
+            </span>
+          </div>
+          <div class="foot-row">
+            <button class="btn-mini" :disabled="enrollingRemain > 0 || listening" @click="enrollVoiceprint">
+              {{ enrollingRemain > 0 ? `录音中 ${enrollingRemain}s` : "录声纹(5s)" }}
+            </button>
+            <button v-if="voiceprints.length" class="btn-mini" :disabled="listening" @click="clearVoiceprints">清空</button>
+            <button v-else class="btn-mini" @click="activeTab = 'settings'">调阈值</button>
+          </div>
+        </div>
         <button class="btn-dashed" @click="handleImportPdf">+ 导入 PDF 简历</button>
         <div class="foot-row">
           <button class="btn-mini" @click="toggleHud">伴随浮窗</button>
@@ -573,10 +646,10 @@ onBeforeUnmount(() => {
             <span class="top-meta">{{ currentCand.role_tag }} · {{ currentCand.slot }}</span>
           </div>
           <div class="top-right">
-            <select v-model="defaultSpeakerRole" class="role-select" title="当前新录入/转写的默认说话角色">
-              <option value="candidate">当前说话：候选人</option>
-              <option value="interviewer">当前说话：面试官</option>
-            </select>
+            <div class="mode-seg" title="选择谈话人识别模式">
+              <button :class="{ active: audioMode === 'single' }" :disabled="listening" @click="audioMode = 'single'">单麦声纹</button>
+              <button :class="{ active: audioMode === 'dual' }" :disabled="listening" @click="audioMode = 'dual'">线上双轨</button>
+            </div>
             <div v-if="listening" class="meter" title="实时麦克风音量">
               <i :style="{ width: `${audioLevel}%` }"></i>
             </div>
@@ -859,6 +932,10 @@ onBeforeUnmount(() => {
                 <input v-model.number="config.audio_chunk_sec" type="number" min="30" max="300" />
               </div>
             </label>
+            <label class="field">
+              <span>单麦声纹匹配阈值（{{ config.vp_threshold.toFixed(2) }}，越高越严格）</span>
+              <input v-model.number="config.vp_threshold" type="range" min="0.25" max="0.95" step="0.01" />
+            </label>
           </div>
         </div>
       </section>
@@ -921,10 +998,23 @@ onBeforeUnmount(() => {
 .top-name { font-size: 15.5px; font-weight: 700; margin-right: 10px; }
 .top-meta { font-size: 12.5px; color: var(--text-3); }
 .top-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.role-select {
-  background: var(--bg); border: 1px solid var(--border); color: var(--text-1);
-  border-radius: 7px; padding: 4px 8px; font-size: 12px;
+.mode-seg {
+  display: inline-flex; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 7px; padding: 2px;
 }
+.mode-seg button {
+  border: none; background: transparent; color: var(--text-2); font-size: 11.5px; font-weight: 500;
+  padding: 3px 9px; border-radius: 5px; cursor: pointer;
+}
+.mode-seg button.active { background: var(--surface); color: var(--text-1); font-weight: 600; box-shadow: var(--shadow-card); }
+.mode-seg button:disabled { opacity: 0.6; cursor: not-allowed; }
+.vp-box {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 8px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.vp-head { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; color: var(--text-2); }
+.vp-tag { font-size: 10.5px; color: var(--text-3); }
+.vp-tag.on { color: var(--live); font-weight: 600; }
 .meter { width: 54px; height: 6px; border-radius: 99px; background: var(--surface-2); overflow: hidden; }
 .meter i { display: block; height: 100%; background: var(--live); transition: width 80ms linear; }
 

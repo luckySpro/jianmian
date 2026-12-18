@@ -10,6 +10,7 @@ import type {
   ParsedResumeMeta,
   RadarSignal,
   Rubric,
+  VoiceprintSummary,
 } from "./types";
 
 export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -41,7 +42,7 @@ export async function loadConfig(): Promise<AppConfig> {
     openai_model: "gpt-4o-mini",
     dashscope_api_key: "",
     dashscope_asr_model: "paraformer-realtime-v2",
-    vp_threshold: 0.48,
+    vp_threshold: 0.72,
     auto_analyze_interval_sec: 15,
     audio_chunk_sec: 90,
     audio_analysis_enabled: true,
@@ -169,14 +170,32 @@ export async function analyzeAudioFile(
   return invoke<RadarSignal[]>("cmd_analyze_audio_file", { cfg, audioPath, candidate });
 }
 
-export async function asrStart(cfg: AppConfig, candidateId: string, channel = "mic"): Promise<string> {
-  if (!isTauri()) throw new Error("请在桌面端窗口中启动实时语音转写");
-  return invoke<string>("cmd_asr_start", { cfg, candidateId, channel });
+export async function vpList(): Promise<VoiceprintSummary[]> {
+  if (!isTauri()) return [];
+  return invoke<VoiceprintSummary[]>("cmd_vp_list");
 }
 
-export async function asrPushAudio(pcmBase64: string): Promise<void> {
+export async function vpEnroll(label: string, pcmBase64: string): Promise<VoiceprintSummary> {
+  if (!isTauri()) throw new Error("请在桌面端录入面试官声纹");
+  return invoke<VoiceprintSummary>("cmd_vp_enroll", { label, pcmBase64 });
+}
+
+export async function vpClear(): Promise<void> {
+  if (isTauri()) await invoke("cmd_vp_clear");
+}
+
+export async function asrStart(
+  cfg: AppConfig,
+  candidateId: string,
+  mode: "single" | "dual"
+): Promise<void> {
+  if (!isTauri()) throw new Error("请在桌面端窗口中启动实时语音转写");
+  await invoke("cmd_asr_start", { cfg, candidateId, mode });
+}
+
+export async function asrPushAudio(channel: string, pcmBase64: string): Promise<void> {
   if (isTauri()) {
-    await invoke("cmd_asr_push_audio", { pcmBase64 });
+    await invoke("cmd_asr_push_audio", { channel, pcmBase64 });
   }
 }
 

@@ -41,7 +41,7 @@ impl Default for AppConfig {
             openai_model: "gpt-4o-mini".to_string(),
             dashscope_api_key: String::new(),
             dashscope_asr_model: "paraformer-realtime-v2".to_string(),
-            vp_threshold: 0.48,
+            vp_threshold: 0.72,
             auto_analyze_interval_sec: 15,
             audio_chunk_sec: 90,
             audio_analysis_enabled: true,
@@ -64,8 +64,8 @@ pub fn save_config(mut cfg: AppConfig) -> Result<AppConfig, String> {
     if cfg.text_model.trim().is_empty() {
         return Err("Track A 文字分析模型不能为空".to_string());
     }
-    if !(0.20..=0.85).contains(&cfg.vp_threshold) {
-        return Err("声纹阈值需在 0.20 ~ 0.85 之间".to_string());
+    if !(0.20..=0.95).contains(&cfg.vp_threshold) {
+        return Err("声纹阈值需在 0.20 ~ 0.95 之间".to_string());
     }
     cfg.auto_analyze_interval_sec = cfg.auto_analyze_interval_sec.clamp(8, 120);
     cfg.audio_chunk_sec = cfg.audio_chunk_sec.clamp(30, 300);

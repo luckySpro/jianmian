@@ -115,8 +115,17 @@ export interface ParsedResumeMeta {
   resume_text?: string | null;
 }
 
+export interface VoiceprintSummary {
+  id: string;
+  label: string;
+  created_at: string;
+}
+
 export interface AsrEventPayload {
   channel: string;
+  role: "interviewer" | "candidate" | string;
+  similarity: number;
+  source: "dual_track" | "voiceprint" | "cluster" | "fallback" | "partial" | string;
   text: string;
   ts: string;
 }
