@@ -52,8 +52,8 @@ impl AudioRingBuffer {
     }
 
     pub fn append_le_bytes(&mut self, pcm_bytes: &[u8]) {
-        for chunk in pcm_bytes.chunks_exact(2) {
-            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+        for &chunk in pcm_bytes.as_chunks::<2>().0 {
+            let s = i16::from_le_bytes(chunk);
             self.samples.push_back(s);
         }
         if self.samples.len() > self.max_samples {
@@ -264,8 +264,8 @@ pub fn list_summaries() -> Result<Vec<VoiceprintSummary>, String> {
 
 pub fn enroll_from_pcm(label: &str, pcm_le_bytes: &[u8]) -> Result<VoiceprintSummary, String> {
     let mut pcm = Vec::with_capacity(pcm_le_bytes.len() / 2);
-    for chunk in pcm_le_bytes.chunks_exact(2) {
-        pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    for &chunk in pcm_le_bytes.as_chunks::<2>().0 {
+        pcm.push(i16::from_le_bytes(chunk));
     }
     let emb = extract_embedding(&pcm)
         .ok_or_else(|| "录音有效人声过短或过轻，请贴近麦克风朗读 3~5 秒".to_string())?;

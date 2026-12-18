@@ -1,5 +1,7 @@
 use crate::cli_detect::find_binary;
 use crate::config::AppConfig;
+use crate::domain::RadarSignal;
+use crate::engine;
 use crate::storage::app_data_dir;
 use crate::voiceprint::{AudioRingBuffer, VoiceprintManager};
 use base64::Engine as _;
@@ -10,11 +12,13 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, Mutex};
+use tokio::time::{sleep, Duration};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
@@ -36,11 +40,32 @@ pub struct AsrStatusPayload {
     pub message: String,
 }
 
+#[derive(Clone, Serialize)]
+pub struct AudioSlicePayload {
+    pub candidate_id: String,
+    pub chunk_index: usize,
+    pub signals: Vec<RadarSignal>,
+}
+
+struct TrackBState {
+    buffer: Vec<u8>,
+    asr_lines: Vec<String>,
+    chunk_index: usize,
+    chunk_sec: u32,
+    chunk_bytes: usize,
+    slice_dir: PathBuf,
+    candidate_id: String,
+    candidate_name: String,
+    cfg: AppConfig,
+}
+
 struct ChannelSession {
     tx: mpsc::UnboundedSender<Vec<u8>>,
+    closing: Arc<AtomicBool>,
     ring: Arc<StdMutex<AudioRingBuffer>>,
     pcm_file: Option<Arc<StdMutex<File>>>,
     pcm_path: Option<PathBuf>,
+    track_b: Option<Arc<StdMutex<TrackBState>>>,
     task_handle: tokio::task::JoinHandle<()>,
 }
 
@@ -50,6 +75,95 @@ pub struct AsrManager {
     vp: Arc<StdMutex<VoiceprintManager>>,
 }
 
+fn transcode_pcm_to_mp3(pcm_path: &Path, mp3_path: &Path) -> bool {
+    let Some(ffmpeg) = find_binary("ffmpeg") else {
+        return false;
+    };
+    Command::new(ffmpeg)
+        .args([
+            "-y",
+            "-f",
+            "s16le",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-i",
+            &pcm_path.display().to_string(),
+            "-b:a",
+            "24k",
+            &mp3_path.display().to_string(),
+        ])
+        .output()
+        .map(|o| o.status.success() && mp3_path.is_file())
+        .unwrap_or(false)
+}
+
+fn fmt_mmss(sec: usize) -> String {
+    format!("{:02}:{:02}", sec / 60, sec % 60)
+}
+
+struct TrackBJob {
+    app: AppHandle,
+    cfg: AppConfig,
+    candidate_id: String,
+    candidate_name: String,
+    chunk_index: usize,
+    time_range: String,
+    asr_window_text: String,
+    slice_dir: PathBuf,
+    pcm_bytes: Vec<u8>,
+}
+
+fn spawn_track_b_slice(job: TrackBJob) {
+    tokio::spawn(async move {
+        let _ = fs::create_dir_all(&job.slice_dir);
+        let raw_path = job.slice_dir.join(format!("chunk_{:03}.pcm", job.chunk_index));
+        let mp3_path = job.slice_dir.join(format!("chunk_{:03}.mp3", job.chunk_index));
+        if fs::write(&raw_path, &job.pcm_bytes).is_err() {
+            return;
+        }
+        let target = if transcode_pcm_to_mp3(&raw_path, &mp3_path) {
+            let _ = fs::remove_file(&raw_path);
+            mp3_path
+        } else {
+            return;
+        };
+
+        let _ = job.app.emit(
+            "asr-status",
+            AsrStatusPayload {
+                running: true,
+                message: format!(
+                    "Track B 正在对照 ASR 复核第 {} 段原声（{}）…",
+                    job.chunk_index, job.time_range
+                ),
+            },
+        );
+
+        if let Ok(signals) = engine::review_audio_slice_with_asr(
+            &job.cfg,
+            &target.display().to_string(),
+            &job.candidate_name,
+            &job.time_range,
+            &job.asr_window_text,
+        )
+        .await
+        {
+            if !signals.is_empty() {
+                let _ = job.app.emit(
+                    "audio-calibration",
+                    AudioSlicePayload {
+                        candidate_id: job.candidate_id,
+                        chunk_index: job.chunk_index,
+                        signals,
+                    },
+                );
+            }
+        }
+    });
+}
+
 impl AsrManager {
     /// 启动单麦声纹（mode = "single"）或线上双轨（mode = "dual"）实时转写
     pub async fn start_mode(
@@ -57,6 +171,7 @@ impl AsrManager {
         app: AppHandle,
         cfg: &AppConfig,
         candidate_id: &str,
+        candidate_name: &str,
         mode: &str,
     ) -> Result<(), String> {
         self.stop_all(app.clone()).await?;
@@ -71,7 +186,7 @@ impl AsrManager {
         };
 
         for (ch, record_file) in channels {
-            self.start_channel(app.clone(), cfg, candidate_id, ch, record_file)
+            self.start_channel(app.clone(), cfg, candidate_id, candidate_name, ch, record_file)
                 .await?;
         }
         Ok(())
@@ -82,6 +197,7 @@ impl AsrManager {
         app: AppHandle,
         cfg: &AppConfig,
         candidate_id: &str,
+        candidate_name: &str,
         channel: &str,
         record_file: bool,
     ) -> Result<(), String> {
@@ -98,14 +214,15 @@ impl AsrManager {
             cfg.dashscope_asr_model.trim().to_string()
         };
 
-        let (pcm_file, pcm_path) = if record_file {
+        let stamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
+        let safe_cid: String = candidate_id
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+
+        let (pcm_file, pcm_path, track_b) = if record_file {
             let audio_dir = app_data_dir()?.join("sessions").join("audio");
             fs::create_dir_all(&audio_dir).map_err(|e| format!("创建录音目录失败: {e}"))?;
-            let stamp = Local::now().format("%Y%m%d_%H%M%S");
-            let safe_cid: String = candidate_id
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
             let path = audio_dir.join(format!("{safe_cid}_{stamp}.pcm"));
             let file = OpenOptions::new()
                 .create(true)
@@ -113,168 +230,239 @@ impl AsrManager {
                 .truncate(true)
                 .open(&path)
                 .map_err(|e| format!("创建录音文件失败: {e}"))?;
-            (Some(Arc::new(StdMutex::new(file))), Some(path))
+
+            let tb = if cfg.audio_analysis_enabled && cfg.analyzer_backend == "agy" {
+                let slice_dir = audio_dir.join(format!("{safe_cid}_{stamp}_slices"));
+                let csec = cfg.audio_chunk_sec.max(30);
+                Some(Arc::new(StdMutex::new(TrackBState {
+                    buffer: Vec::new(),
+                    asr_lines: Vec::new(),
+                    chunk_index: 0,
+                    chunk_sec: csec,
+                    chunk_bytes: (csec as usize) * 16000 * 2,
+                    slice_dir,
+                    candidate_id: candidate_id.to_string(),
+                    candidate_name: candidate_name.to_string(),
+                    cfg: cfg.clone(),
+                })))
+            } else {
+                None
+            };
+            (Some(Arc::new(StdMutex::new(file))), Some(path), tb)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
-        let ws_url = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
-        let mut req = ws_url
-            .into_client_request()
-            .map_err(|e| format!("构造 WebSocket 请求失败: {e}"))?;
-        req.headers_mut().insert(
-            "Authorization",
-            HeaderValue::from_str(&format!("Bearer {api_key}"))
-                .map_err(|e| format!("无效的 API Key 字符: {e}"))?,
-        );
-        req.headers_mut()
-            .insert("user-agent", HeaderValue::from_static("interview-copilot/0.2"));
-
-        let (ws_stream, _) = tokio_tungstenite::connect_async(req)
-            .await
-            .map_err(|e| format!("[{channel}] 连接阿里云百炼 ASR 失败: {e}"))?;
-        let (mut write, mut read) = ws_stream.split();
-
-        let task_id = Uuid::new_v4().simple().to_string();
-        let run_task = json!({
-            "header": {
-                "action": "run-task",
-                "task_id": task_id,
-                "streaming": "duplex"
-            },
-            "payload": {
-                "task_group": "audio",
-                "task": "asr",
-                "function": "recognition",
-                "model": model,
-                "parameters": {
-                    "format": "pcm",
-                    "sample_rate": 16000,
-                    "max_sentence_silence": 800,
-                    "punctuation_prediction_enabled": true,
-                    "inverse_text_normalization_enabled": true
-                },
-                "input": {}
-            }
-        });
-        write
-            .send(Message::Text(run_task.to_string().into()))
-            .await
-            .map_err(|e| format!("[{channel}] 发送 run-task 失败: {e}"))?;
-
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let ring = Arc::new(StdMutex::new(AudioRingBuffer::new(120)));
+        let closing = Arc::new(AtomicBool::new(false));
+        let closing_clone = closing.clone();
+        let ring = Arc::new(StdMutex::new(AudioRingBuffer::new(180)));
         let ring_clone = ring.clone();
         let vp_clone = self.vp.clone();
+        let tb_for_task = track_b.clone();
         let threshold = cfg.vp_threshold;
         let ch_name = channel.to_string();
         let app_clone = app.clone();
-        let tid_clone = task_id.clone();
 
+        // 后台连接循环：支持握手缓冲 + 断线自动重连（最多 10 次）+ 时间偏移对齐
         let task_handle = tokio::spawn(async move {
-            let _ = app_clone.emit(
-                "asr-status",
-                AsrStatusPayload {
-                    running: true,
-                    message: format!("[{ch_name}] 实时转写已连接"),
-                },
-            );
+            let mut time_offset_ms: u64 = 0;
+            let mut last_end_ms: u64 = 0;
+            let mut retries: u32 = 0;
+            let mut pending: Vec<Vec<u8>> = Vec::new();
 
-            loop {
-                tokio::select! {
-                    maybe_pcm = rx.recv() => {
-                        match maybe_pcm {
-                            Some(bytes) if !bytes.is_empty() => {
-                                if write.send(Message::Binary(bytes.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            None => {
-                                let finish = json!({
-                                    "header": {
-                                        "action": "finish-task",
-                                        "task_id": tid_clone,
-                                        "streaming": "duplex"
-                                    },
-                                    "payload": { "input": {} }
-                                });
-                                let _ = write.send(Message::Text(finish.to_string().into())).await;
-                                let _ = write.close().await;
-                                break;
-                            }
-                            _ => {}
-                        }
+            while !closing_clone.load(Ordering::Relaxed) && retries <= 10 {
+                let ws_url = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
+                let Ok(mut req) = ws_url.into_client_request() else {
+                    break;
+                };
+                let Ok(auth_val) = HeaderValue::from_str(&format!("Bearer {api_key}")) else {
+                    let _ = app_clone.emit("asr-error", "无效的 DASHSCOPE_API_KEY 字符".to_string());
+                    break;
+                };
+                req.headers_mut().insert("Authorization", auth_val);
+                req.headers_mut()
+                    .insert("user-agent", HeaderValue::from_static("interview-copilot/0.3"));
+
+                let conn = tokio_tungstenite::connect_async(req).await;
+                let Ok((ws_stream, _)) = conn else {
+                    retries += 1;
+                    let _ = app_clone.emit(
+                        "asr-status",
+                        AsrStatusPayload {
+                            running: true,
+                            message: format!("[{ch_name}] 连接失败，正在第 {retries} 次重连…"),
+                        },
+                    );
+                    sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+
+                let (mut write, mut read) = ws_stream.split();
+                let task_id = Uuid::new_v4().simple().to_string();
+                let run_task = json!({
+                    "header": {
+                        "action": "run-task",
+                        "task_id": task_id,
+                        "streaming": "duplex"
+                    },
+                    "payload": {
+                        "task_group": "audio",
+                        "task": "asr",
+                        "function": "recognition",
+                        "model": model,
+                        "parameters": {
+                            "format": "pcm",
+                            "sample_rate": 16000,
+                            "max_sentence_silence": 800,
+                            "punctuation_prediction_enabled": true,
+                            "inverse_text_normalization_enabled": true
+                        },
+                        "input": {}
                     }
-                    maybe_msg = read.next() => {
-                        match maybe_msg {
-                            Some(Ok(Message::Text(txt))) => {
-                                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                    let event = v["header"]["event"].as_str().unwrap_or("");
-                                    if event == "result-generated" {
-                                        let sentence = &v["payload"]["output"]["sentence"];
-                                        let text = sentence["text"].as_str().unwrap_or("").trim();
-                                        if text.is_empty() {
-                                            continue;
-                                        }
-                                        let is_end = sentence["sentence_end"].as_bool().unwrap_or(false);
-                                        let ts = Local::now().format("%H:%M:%S").to_string();
+                });
+                if write.send(Message::Text(run_task.to_string().into())).await.is_err() {
+                    retries += 1;
+                    sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
 
-                                        if is_end {
-                                            let (role, similarity, source) = if ch_name == "interviewer" || ch_name == "candidate" {
-                                                (ch_name.clone(), 1.0, "dual_track".to_string())
-                                            } else {
-                                                let begin_ms = sentence["begin_time"].as_u64().unwrap_or(0);
-                                                let end_ms = sentence["end_time"].as_u64().unwrap_or(begin_ms + 400);
-                                                let pcm_slice = ring_clone
-                                                    .lock()
-                                                    .map(|rb| rb.slice_ms(begin_ms, end_ms, 120))
-                                                    .unwrap_or_default();
-                                                if let Ok(mut vp) = vp_clone.lock() {
-                                                    let dec = vp.classify(&pcm_slice, threshold);
-                                                    (dec.role, dec.similarity, dec.source)
-                                                } else {
-                                                    ("candidate".to_string(), 0.0, "fallback".to_string())
-                                                }
-                                            };
-                                            let _ = app_clone.emit("asr-final", AsrEventPayload {
-                                                channel: ch_name.clone(),
-                                                role,
-                                                similarity,
-                                                source,
-                                                text: text.to_string(),
-                                                ts,
-                                            });
-                                        } else {
-                                            let preview_role = if ch_name == "interviewer" { "interviewer" } else { "candidate" };
-                                            let _ = app_clone.emit("asr-partial", AsrEventPayload {
-                                                channel: ch_name.clone(),
-                                                role: preview_role.to_string(),
-                                                similarity: 0.0,
-                                                source: "partial".to_string(),
-                                                text: text.to_string(),
-                                                ts,
-                                            });
+                let mut started = false;
+                let mut fatal_err = false;
+                let status_msg = if retries == 0 {
+                    format!("[{ch_name}] 实时转写已连接")
+                } else {
+                    format!("[{ch_name}] 已自动重连（第 {retries} 次）")
+                };
+                retries = 0;
+                let _ = app_clone.emit(
+                    "asr-status",
+                    AsrStatusPayload {
+                        running: true,
+                        message: status_msg,
+                    },
+                );
+
+                loop {
+                    tokio::select! {
+                        maybe_pcm = rx.recv() => {
+                            match maybe_pcm {
+                                Some(bytes) if !bytes.is_empty() => {
+                                    if !started {
+                                        pending.push(bytes);
+                                        if pending.len() > 60 {
+                                            pending.remove(0);
                                         }
-                                    } else if event == "task-failed" {
-                                        let err = v["header"]["error_message"]
-                                            .as_str()
-                                            .unwrap_or("百炼 ASR 返回 task-failed");
-                                        let _ = app_clone.emit("asr-error", format!("[{ch_name}] {err}"));
-                                        break;
-                                    } else if event == "task-finished" {
+                                    } else if write.send(Message::Binary(bytes.into())).await.is_err() {
                                         break;
                                     }
                                 }
+                                None => {
+                                    closing_clone.store(true, Ordering::Relaxed);
+                                    let finish = json!({
+                                        "header": {
+                                            "action": "finish-task",
+                                            "task_id": task_id,
+                                            "streaming": "duplex"
+                                        },
+                                        "payload": { "input": {} }
+                                    });
+                                    let _ = write.send(Message::Text(finish.to_string().into())).await;
+                                    let _ = write.close().await;
+                                    break;
+                                }
+                                _ => {}
                             }
-                            Some(Err(e)) => {
-                                let _ = app_clone.emit("asr-error", format!("[{ch_name}] ASR 连接中断: {e}"));
-                                break;
+                        }
+                        maybe_msg = read.next() => {
+                            match maybe_msg {
+                                Some(Ok(Message::Text(txt))) => {
+                                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                        let event = v["header"]["event"].as_str().unwrap_or("");
+                                        if event == "task-started" {
+                                            started = true;
+                                            for buf in pending.drain(..) {
+                                                let _ = write.send(Message::Binary(buf.into())).await;
+                                            }
+                                        } else if event == "result-generated" {
+                                            let sentence = &v["payload"]["output"]["sentence"];
+                                            let text = sentence["text"].as_str().unwrap_or("").trim();
+                                            if text.is_empty() {
+                                                continue;
+                                            }
+                                            let is_end = sentence["sentence_end"].as_bool().unwrap_or(false);
+                                            let ts = Local::now().format("%H:%M:%S").to_string();
+                                            let begin_ms = sentence["begin_time"].as_u64().unwrap_or(0) + time_offset_ms;
+                                            let end_ms = sentence["end_time"].as_u64().unwrap_or(sentence["begin_time"].as_u64().unwrap_or(0) + 400) + time_offset_ms;
+                                            if end_ms > last_end_ms {
+                                                last_end_ms = end_ms;
+                                            }
+
+                                            if is_end {
+                                                let (role, similarity, source) = if ch_name == "interviewer" || ch_name == "candidate" {
+                                                    (ch_name.clone(), 1.0, "dual_track".to_string())
+                                                } else {
+                                                    let pcm_slice = ring_clone
+                                                        .lock()
+                                                        .map(|rb| rb.slice_ms(begin_ms, end_ms, 120))
+                                                        .unwrap_or_default();
+                                                    if let Ok(mut vp) = vp_clone.lock() {
+                                                        let dec = vp.classify(&pcm_slice, threshold);
+                                                        (dec.role, dec.similarity, dec.source)
+                                                    } else {
+                                                        ("candidate".to_string(), 0.0, "fallback".to_string())
+                                                    }
+                                                };
+                                                if let Some(tb_arc) = &tb_for_task {
+                                                    if let Ok(mut tb) = tb_arc.lock() {
+                                                        let role_cn = if role == "interviewer" { "面试官" } else { "候选人" };
+                                                        tb.asr_lines.push(format!("[{}] {}: {}", ts, role_cn, text));
+                                                    }
+                                                }
+                                                let _ = app_clone.emit("asr-final", AsrEventPayload {
+                                                    channel: ch_name.clone(),
+                                                    role,
+                                                    similarity,
+                                                    source,
+                                                    text: text.to_string(),
+                                                    ts,
+                                                });
+                                            } else {
+                                                let preview_role = if ch_name == "interviewer" { "interviewer" } else { "candidate" };
+                                                let _ = app_clone.emit("asr-partial", AsrEventPayload {
+                                                    channel: ch_name.clone(),
+                                                    role: preview_role.to_string(),
+                                                    similarity: 0.0,
+                                                    source: "partial".to_string(),
+                                                    text: text.to_string(),
+                                                    ts,
+                                                });
+                                            }
+                                        } else if event == "task-failed" {
+                                            let err = v["header"]["error_message"]
+                                                .as_str()
+                                                .unwrap_or("百炼 ASR 返回 task-failed");
+                                            let _ = app_clone.emit("asr-error", format!("[{ch_name}] {err}"));
+                                            fatal_err = true;
+                                            break;
+                                        } else if event == "task-finished" {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(Err(_)) | None => break,
+                                _ => {}
                             }
-                            None => break,
-                            _ => {}
                         }
                     }
                 }
+
+                if fatal_err || closing_clone.load(Ordering::Relaxed) {
+                    break;
+                }
+                time_offset_ms = last_end_ms;
+                retries += 1;
+                sleep(Duration::from_millis(900)).await;
             }
         });
 
@@ -283,16 +471,23 @@ impl AsrManager {
             channel.to_string(),
             ChannelSession {
                 tx,
+                closing,
                 ring,
                 pcm_file,
                 pcm_path,
+                track_b,
                 task_handle,
             },
         );
         Ok(())
     }
 
-    pub async fn push_pcm_base64(&self, channel: &str, pcm_base64: &str) -> Result<(), String> {
+    pub async fn push_pcm_base64(
+        &self,
+        app: &AppHandle,
+        channel: &str,
+        pcm_base64: &str,
+    ) -> Result<(), String> {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(pcm_base64)
             .map_err(|e| format!("解码 PCM Base64 失败: {e}"))?;
@@ -304,6 +499,32 @@ impl AsrManager {
             if let Some(f_arc) = &sess.pcm_file {
                 if let Ok(mut f) = f_arc.lock() {
                     let _ = f.write_all(&bytes);
+                }
+            }
+            // Track B：累计满 chunk_sec（默认 90s）自动异步切片精听
+            if let Some(tb_arc) = &sess.track_b {
+                if let Ok(mut tb) = tb_arc.lock() {
+                    tb.buffer.extend_from_slice(&bytes);
+                    if tb.buffer.len() >= tb.chunk_bytes {
+                        let n = tb.chunk_bytes;
+                        let slice_bytes: Vec<u8> = tb.buffer.drain(..n).collect();
+                        let start_s = tb.chunk_index * (tb.chunk_sec as usize);
+                        tb.chunk_index += 1;
+                        let end_s = tb.chunk_index * (tb.chunk_sec as usize);
+                        let time_range = format!("{}–{}", fmt_mmss(start_s), fmt_mmss(end_s));
+                        let asr_win = std::mem::take(&mut tb.asr_lines).join("\n");
+                        spawn_track_b_slice(TrackBJob {
+                            app: app.clone(),
+                            cfg: tb.cfg.clone(),
+                            candidate_id: tb.candidate_id.clone(),
+                            candidate_name: tb.candidate_name.clone(),
+                            chunk_index: tb.chunk_index,
+                            time_range,
+                            asr_window_text: asr_win,
+                            slice_dir: tb.slice_dir.clone(),
+                            pcm_bytes: slice_bytes,
+                        });
+                    }
                 }
             }
             let _ = sess.tx.send(bytes);
@@ -322,10 +543,35 @@ impl AsrManager {
 
         let mut saved_audio: Option<String> = None;
         for (_, sess) in drained {
+            sess.closing.store(true, Ordering::Relaxed);
             drop(sess.tx);
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(3), sess.task_handle).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), sess.task_handle).await;
             drop(sess.pcm_file);
+
+            // 若 Track B 尾片 >= 3 秒（96000 字节），异步补跑最后一段对照 ASR 复核
+            if let Some(tb_arc) = sess.track_b {
+                if let Ok(mut tb) = tb_arc.lock() {
+                    if tb.buffer.len() >= 16000 * 2 * 3 {
+                        let tail = std::mem::take(&mut tb.buffer);
+                        let start_s = tb.chunk_index * (tb.chunk_sec as usize);
+                        tb.chunk_index += 1;
+                        let end_s = start_s + (tail.len() / (16000 * 2));
+                        let time_range = format!("{}–{} 尾片", fmt_mmss(start_s), fmt_mmss(end_s));
+                        let asr_win = std::mem::take(&mut tb.asr_lines).join("\n");
+                        spawn_track_b_slice(TrackBJob {
+                            app: app.clone(),
+                            cfg: tb.cfg.clone(),
+                            candidate_id: tb.candidate_id.clone(),
+                            candidate_name: tb.candidate_name.clone(),
+                            chunk_index: tb.chunk_index,
+                            time_range,
+                            asr_window_text: asr_win,
+                            slice_dir: tb.slice_dir.clone(),
+                            pcm_bytes: tail,
+                        });
+                    }
+                }
+            }
 
             if let Some(pcm_path) = sess.pcm_path {
                 let size = fs::metadata(&pcm_path).map(|m| m.len()).unwrap_or(0);
@@ -333,33 +579,13 @@ impl AsrManager {
                     let _ = fs::remove_file(&pcm_path);
                     continue;
                 }
-                if let Some(ffmpeg) = find_binary("ffmpeg") {
-                    let mp3_path = pcm_path.with_extension("mp3");
-                    let status = Command::new(ffmpeg)
-                        .args([
-                            "-y",
-                            "-f",
-                            "s16le",
-                            "-ar",
-                            "16000",
-                            "-ac",
-                            "1",
-                            "-i",
-                            &pcm_path.display().to_string(),
-                            "-b:a",
-                            "24k",
-                            &mp3_path.display().to_string(),
-                        ])
-                        .output();
-                    if let Ok(o) = status {
-                        if o.status.success() && mp3_path.is_file() {
-                            let _ = fs::remove_file(&pcm_path);
-                            saved_audio = Some(mp3_path.display().to_string());
-                            continue;
-                        }
-                    }
+                let mp3_path = pcm_path.with_extension("mp3");
+                if transcode_pcm_to_mp3(&pcm_path, &mp3_path) {
+                    let _ = fs::remove_file(&pcm_path);
+                    saved_audio = Some(mp3_path.display().to_string());
+                } else {
+                    saved_audio = Some(pcm_path.display().to_string());
                 }
-                saved_audio = Some(pcm_path.display().to_string());
             }
         }
 

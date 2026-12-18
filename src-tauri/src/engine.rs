@@ -149,8 +149,41 @@ async fn run_openai_compatible(
         .ok_or_else(|| "API 响应缺少 choices[0].message.content".to_string())
 }
 
-/// 统一调用当前配置的 AI 引擎（支持 agy / claude / codex / gemini / ollama / openai_compatible）
+/// 统一调用当前配置的 AI 引擎（主 CLI 失败且配置了 OpenAI Key 时自动无缝兜底）
 pub async fn invoke_llm(
+    cfg: &AppConfig,
+    model_override: Option<&str>,
+    system_prompt: &str,
+    user_prompt: &str,
+    add_dir: Option<&Path>,
+    timeout_sec: u64,
+) -> Result<String, String> {
+    let primary = invoke_llm_once(
+        cfg,
+        model_override,
+        system_prompt,
+        user_prompt,
+        add_dir,
+        timeout_sec,
+    )
+    .await;
+    if primary.is_ok() {
+        return primary;
+    }
+    if cfg.analyzer_backend != "openai_compatible"
+        && !cfg.openai_api_key.trim().is_empty()
+        && add_dir.is_none()
+    {
+        if let Ok(fallback) =
+            run_openai_compatible(cfg, system_prompt, user_prompt, timeout_sec).await
+        {
+            return Ok(fallback);
+        }
+    }
+    primary
+}
+
+async fn invoke_llm_once(
     cfg: &AppConfig,
     model_override: Option<&str>,
     system_prompt: &str,
@@ -323,9 +356,22 @@ pub async fn analyze_live(
             .join("\n")
     };
 
+    let audio_notes = if cand.signals.is_empty() {
+        String::new()
+    } else {
+        let joined = cand
+            .signals
+            .iter()
+            .take(6)
+            .map(|s| format!("- [{}] {}: {}", s.kind, s.title, s.detail))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\n\n【Track B 原声校准与核验提示（请重点采信并回灌）】\n{joined}")
+    };
+
     let sys = build_system_prompt(cand, rubric);
     let user = format!(
-        "以下是实时面试逐字稿：\n{transcript}\n\n\
+        "以下是实时面试逐字稿：\n{transcript}{audio_notes}\n\n\
         请严格输出如下 JSON：\n\
         {{\n\
           \"progress_summary\": \"一句话总结当前聊到哪、整体印象\",\n\
@@ -505,10 +551,20 @@ pub async fn generate_final_report(
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let audio_review_block = if cand.signals.is_empty() {
+        "（暂无原声对照复核条目）".to_string()
+    } else {
+        cand.signals
+            .iter()
+            .map(|s| format!("- [{}] {}：{}", s.kind, s.title, s.detail))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let sys = build_system_prompt(cand, rubric);
     let user = format!(
         "面试已结束，请为候选人 **{}** 输出一份结构化中文 Markdown 面评纪要（不要用 ```markdown 包裹）。\n\n\
         【完整对话记录】\n{}\n\n\
+        【原声对照 ASR 复核结果（请重点采信原声纠错与语气判断）】\n{}\n\n\
         【当前五维评分参考】\n{}\n\n\
         请严格包含以下 6 个章节：\n\
         ## 1. 一句话结论与录用建议（含建议等级 S~C 与定位）\n\
@@ -519,57 +575,302 @@ pub async fn generate_final_report(
         ## 6. 建议入职后前 30 天培养路径",
         cand.name,
         transcript,
+        audio_review_block,
         serde_json::to_string(&cand.scores).unwrap_or_default()
     );
     invoke_llm(cfg, Some(&cfg.text_model), &sys, &user, None, 120).await
 }
 
-/// Track B：使用 agy 精听归档 MP3 原声，产出语气信号与 ASR 误听纠错
+/// Track B：把完整归档录音按 chunk_sec 切片，结合 ASR 逐字稿逐段对照复核
 pub async fn analyze_audio_file(
     cfg: &AppConfig,
     audio_path: &str,
     cand: &Candidate,
 ) -> Result<Vec<RadarSignal>, String> {
     if cfg.analyzer_backend != "agy" {
-        return Err("原声精听校准当前仅支持 Antigravity CLI (agy) 引擎".to_string());
+        return Err("原声对照 ASR 复核当前仅支持 Antigravity CLI (agy) 引擎".to_string());
     }
     let p = Path::new(audio_path);
     if !p.is_file() {
         return Err(format!("找不到录音文件：{audio_path}"));
     }
+
+    let full_asr = if cand.utterances.is_empty() {
+        "（暂无对应 ASR 文本）".to_string()
+    } else {
+        cand.utterances
+            .iter()
+            .map(|u| {
+                let role = if u.role == "interviewer" { "面试官" } else { "候选人" };
+                format!("[{}] {}: {}", u.ts, role, u.text)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // 若有 ffmpeg，按配置的 audio_chunk_sec 切片逐段复核；否则整段复核
+    let mut chunk_files: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(ffmpeg) = find_binary("ffmpeg") {
+        let out_dir = p.with_extension("relisten_slices");
+        let _ = std::fs::create_dir_all(&out_dir);
+        if let Ok(entries) = std::fs::read_dir(&out_dir) {
+            for e in entries.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        let pattern = out_dir.join("chunk_%03d.mp3");
+        let ok = std::process::Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                &p.display().to_string(),
+                "-f",
+                "segment",
+                "-segment_time",
+                &cfg.audio_chunk_sec.max(30).to_string(),
+                "-reset_timestamps",
+                "1",
+                "-c",
+                "copy",
+                &pattern.display().to_string(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            if let Ok(entries) = std::fs::read_dir(&out_dir) {
+                for e in entries.flatten() {
+                    let ep = e.path();
+                    if ep.extension().and_then(|s| s.to_str()) == Some("mp3")
+                        && std::fs::metadata(&ep).map(|m| m.len()).unwrap_or(0) > 400
+                    {
+                        chunk_files.push(ep);
+                    }
+                }
+            }
+            chunk_files.sort();
+        }
+    }
+    if chunk_files.is_empty() {
+        chunk_files.push(p.to_path_buf());
+    }
+
+    let mut all_signals: Vec<RadarSignal> = Vec::new();
+    let total = chunk_files.len();
+    for (idx, cf) in chunk_files.iter().enumerate() {
+        let range = format!("第 {}/{} 段", idx + 1, total);
+        let sigs = review_audio_slice_with_asr(
+            cfg,
+            &cf.display().to_string(),
+            &cand.name,
+            &range,
+            &full_asr,
+        )
+        .await?;
+        all_signals.extend(sigs);
+    }
+    Ok(all_signals)
+}
+
+/// 将单个原声切片 MP3 与对应时间窗的 ASR 逐字稿一起送给大模型逐句对照复核
+pub async fn review_audio_slice_with_asr(
+    cfg: &AppConfig,
+    audio_path: &str,
+    candidate_name: &str,
+    time_range: &str,
+    asr_window_text: &str,
+) -> Result<Vec<RadarSignal>, String> {
+    if cfg.analyzer_backend != "agy" {
+        return Err("原声对照 ASR 复核当前仅支持 Antigravity CLI (agy) 引擎".to_string());
+    }
+    let p = Path::new(audio_path);
+    if !p.is_file() {
+        return Err(format!("找不到录音切片：{audio_path}"));
+    }
+    let asr_excerpt: String = if asr_window_text.trim().is_empty() {
+        "（该时段暂无对齐的 ASR 文本）".to_string()
+    } else {
+        asr_window_text.chars().take(6000).collect()
+    };
+
     let prompt = format!(
-        "请调用 `read_file` 亲耳精听候选人 {} 的面试录音：{}。\n\
-        重点检查：1) ASR 误听的专业名词纠错；2) 候选人回答时的语气信号（犹豫/照念/自信/情绪波动）；3) 风险预警。\n\
-        只输出合法 JSON：\n\
-        {{\"signals\":[{{\"kind\":\"ok|warn|danger\",\"title\":\"标签·简述(<=18字)\",\"detail\":\"具体时间点与依据(<=50字)\"}}]}}",
-        cand.name,
-        p.display()
+        "请先调用 `read_file` 亲耳精听候选人 {} 的面试原声录音切片（{}）：{}\n\n\
+        【同一时间段的实时 ASR 识别文本（请逐句对照原声复核）】\n{}\n\n\
+        请输出 4 类结构化校准结果：\n\
+        1. asr_corrections：ASR 误听/漏字/角色听反的纠错（原 ASR → 原声实际内容）\n\
+        2. tone_signals：语气信号（自信流畅/明显犹豫/疑似照念/回避转折）\n\
+        3. verified_facts：原声核实的关键事实\n\
+        4. risk_flags：风险预警\n\n\
+        严格只输出合法 JSON：\n\
+        {{\n\
+          \"audio_summary\": \"一句话总结该段原声复核结论\",\n\
+          \"asr_corrections\": [{{\"asr\": \"误听词\", \"actual\": \"实际原声\", \"note\": \"简述\"}}],\n\
+          \"tone_signals\": [{{\"tag\": \"标签\", \"detail\": \"依据\"}}],\n\
+          \"verified_facts\": [\"事实1\"],\n\
+          \"risk_flags\": [\"风险1\"]\n\
+        }}",
+        candidate_name,
+        time_range,
+        p.display(),
+        asr_excerpt
     );
     let raw = invoke_llm(
         cfg,
         Some(&cfg.audio_model),
-        "你是专业面试原声质检员，只输出合法 JSON。",
+        "你是专业面试原声复核员，负责把实时 ASR 逐字稿与真实录音对照校准，只输出合法 JSON。",
         &prompt,
         p.parent(),
         150,
     )
     .await?;
     let val = extract_json_value(&raw)?;
-    let list = val["signals"]
+    let mut out: Vec<RadarSignal> = Vec::new();
+
+    if let Some(arr) = val["asr_corrections"].as_array() {
+        for item in arr {
+            let asr = item["asr"].as_str().unwrap_or("").trim();
+            let actual = item["actual"].as_str().unwrap_or("").trim();
+            if !asr.is_empty() || !actual.is_empty() {
+                out.push(RadarSignal {
+                    kind: "warn".to_string(),
+                    title: format!("ASR 纠错 ({time_range})"),
+                    detail: format!("「{asr}」→「{actual}」{}", item["note"].as_str().map(|s| if s.is_empty() { String::new() } else { format!("（{s}）") }).unwrap_or_default()),
+                });
+            }
+        }
+    }
+    if let Some(arr) = val["tone_signals"].as_array() {
+        for item in arr {
+            let tag = item["tag"].as_str().unwrap_or("语气").trim();
+            let detail = item["detail"].as_str().unwrap_or("").trim();
+            if !detail.is_empty() {
+                out.push(RadarSignal {
+                    kind: "ok".to_string(),
+                    title: format!("语气 · {tag} ({time_range})"),
+                    detail: detail.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(arr) = val["verified_facts"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(RadarSignal {
+                    kind: "ok".to_string(),
+                    title: format!("原声核实 ({time_range})"),
+                    detail: s.to_string(),
+                });
+            }
+        }
+    }
+    if let Some(arr) = val["risk_flags"].as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(RadarSignal {
+                    kind: "danger".to_string(),
+                    title: format!("风险预警 ({time_range})"),
+                    detail: s.to_string(),
+                });
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(sum) = val["audio_summary"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(RadarSignal {
+                kind: "ok".to_string(),
+                title: format!("原声复核 ({time_range})"),
+                detail: sum.to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// 从粘贴的 JD 文本或导入的 PDF 岗位文件自动拆解结构化 Rubric
+pub async fn parse_jd_to_rubric(
+    cfg: &AppConfig,
+    jd_text: &str,
+    pdf_path: Option<&str>,
+) -> Result<Rubric, String> {
+    let trimmed = jd_text.trim();
+    let pdf_opt = pdf_path
+        .map(Path::new)
+        .filter(|p| p.is_file());
+
+    let (prompt, add_dir) = if let Some(p) =
+        pdf_opt.filter(|_| trimmed.chars().count() < 40 && cfg.analyzer_backend == "agy")
+    {
+        (
+            format!(
+                "请先调用 `read_file` 阅读岗位需求 PDF：{}，提取岗位核心要求并转化为结构化面试标准（Rubric）。\n\n\
+                只输出合法 JSON：\n\
+                {{\"role_title\":\"岗位名称\",\"core_goal\":\"1-2句核心目标与培养定位\",\"key_traits\":\"性格、态度与软素质偏好\",\"pragmatic_bar\":\"务实录用门槛与可放宽点\",\"custom_questions\":[\"必问母题1\",\"必问母题2\",\"必问母题3\",\"必问母题4\",\"必问母题5\"],\"extra_notes\":\"薪资/出差/加分项等补充\"}}",
+                p.display()
+            ),
+            p.parent(),
+        )
+    } else {
+        if trimmed.is_empty() {
+            return Err("请先粘贴岗位需求（JD）文本或导入岗位文件".to_string());
+        }
+        let excerpt: String = trimmed.chars().take(12000).collect();
+        (
+            format!(
+                "请将以下岗位需求（JD）拆解为一份实战派结构化面试标准（Rubric），生成的通用母题要犀利、接地气、可直接拿来问候选人。\n\n【原始岗位需求】\n{}\n\n\
+                只输出合法 JSON：\n\
+                {{\"role_title\":\"岗位名称\",\"core_goal\":\"1-2句核心目标与培养定位\",\"key_traits\":\"性格、态度与软素质偏好\",\"pragmatic_bar\":\"务实录用门槛与可放宽点\",\"custom_questions\":[\"必问母题1\",\"必问母题2\",\"必问母题3\",\"必问母题4\",\"必问母题5\"],\"extra_notes\":\"薪资/出差/加分项等补充\"}}",
+                excerpt
+            ),
+            None,
+        )
+    };
+
+    let raw = invoke_llm(
+        cfg,
+        Some(&cfg.parse_model),
+        "你是资深技术招聘负责人，擅长把岗位 JD 拆解为高信噪比的结构化面试标准，只输出合法 JSON。",
+        &prompt,
+        add_dir,
+        90,
+    )
+    .await?;
+    let val = extract_json_value(&raw)?;
+    let def = Rubric::default();
+    let qs = val["custom_questions"]
         .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    Some(RadarSignal {
-                        kind: item["kind"].as_str().unwrap_or("warn").to_string(),
-                        title: item["title"].as_str()?.to_string(),
-                        detail: item["detail"].as_str().unwrap_or("").to_string(),
-                    })
-                })
-                .collect()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .take(12)
+                .collect::<Vec<_>>()
         })
-        .unwrap_or_default();
-    Ok(list)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(def.custom_questions);
+
+    Ok(Rubric {
+        role_title: val["role_title"].as_str().unwrap_or(&def.role_title).trim().to_string(),
+        core_goal: val["core_goal"].as_str().unwrap_or(&def.core_goal).trim().to_string(),
+        key_traits: val["key_traits"].as_str().unwrap_or(&def.key_traits).trim().to_string(),
+        pragmatic_bar: val["pragmatic_bar"].as_str().unwrap_or(&def.pragmatic_bar).trim().to_string(),
+        custom_questions: qs,
+        extra_notes: val["extra_notes"].as_str().unwrap_or("").trim().to_string(),
+    })
+}
+
+/// 检测 agy CLI 登录态（agy login --status）
+pub async fn check_agy_auth(cfg: &AppConfig) -> Result<String, String> {
+    let bin = resolve_bin(cfg, "agy")?;
+    let args = vec!["login".to_string(), "--status".to_string()];
+    match run_command_with_timeout(&bin, &args, 12).await {
+        Ok(out) => {
+            let first = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("已登录");
+            Ok(first.trim().to_string())
+        }
+        Err(e) => Err(format!("agy 未登录或检测失败：{e}")),
+    }
 }
 
 /// 设置页一键连通性探针

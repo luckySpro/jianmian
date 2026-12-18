@@ -365,3 +365,114 @@ pub fn export_candidate_markdown(cand: &Candidate) -> String {
     }
     md
 }
+
+/// 快速新建空白候选人（无 PDF 简历时直接开面）
+pub fn create_candidate(
+    name: &str,
+    age: &str,
+    slot: &str,
+    mode_hint: &str,
+) -> Result<Candidate, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("候选人姓名不能为空".to_string());
+    }
+    let cand = Candidate {
+        id: format!("c-{}", &Uuid::new_v4().to_string()[..8]),
+        name: clean_name.chars().take(24).collect(),
+        age: age.trim().chars().take(16).collect(),
+        slot: if slot.trim().is_empty() {
+            Local::now().format("%m-%d %H:%M").to_string()
+        } else {
+            slot.trim().to_string()
+        },
+        mode_hint: if mode_hint == "offline" {
+            "offline".to_string()
+        } else {
+            "online".to_string()
+        },
+        tier: "B+".to_string(),
+        role_tag: "待面试评估".to_string(),
+        summary: "手动新建候选人，尚未上传简历 PDF。".to_string(),
+        verdict: "待面试".to_string(),
+        focus_points: vec!["核查核心项目真实职责".to_string(), "考察 AI 工具使用深度".to_string()],
+        scores: FiveScores::default(),
+        next_questions: vec![SuggestedQuestion {
+            category: "开场抽检".to_string(),
+            question: "先简单介绍一下你最近一年做得最有成就感的一个项目，以及你在里面负责的核心部分。".to_string(),
+            why: "快速建立技术基准线".to_string(),
+            asked: false,
+        }],
+        signals: vec![],
+        utterances: vec![],
+        resume_text: String::new(),
+        resume_pdf: String::new(),
+        progress_summary: String::new(),
+        final_report: String::new(),
+        last_audio_path: String::new(),
+    };
+    let mut list = load_candidates()?;
+    list.insert(0, cand.clone());
+    save_candidates(&list)?;
+    Ok(cand)
+}
+
+/// 读取本地 JD 文本或 PDF 文件内容
+pub fn read_jd_file(file_path: &str) -> Result<String, String> {
+    let path = Path::new(file_path);
+    if !path.is_file() {
+        return Err("所选岗位文件不存在".to_string());
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if ext == "pdf" {
+        if let Some(bin) = find_binary("pdftotext") {
+            let out = Command::new(bin)
+                .args(["-layout", file_path, "-"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            return Ok(out);
+        }
+        return Ok(String::new());
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("读取岗位文件失败: {e}"))
+}
+
+/// 导出全部候选人横向对比汇总 Markdown
+pub fn export_leaderboard_markdown(candidates: &[Candidate], rubric: &Rubric) -> String {
+    let mut md = format!(
+        "# 候选人横向对比总榜\n\n- **目标岗位**：{}\n- **导出时间**：{}\n- **候选人数**：{}\n\n| 候选人 | 初评 | 专业 | AI | 可塑 | 抗压 | FDE | 均分 | 当前定性 | 一句话进度 |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+        rubric.role_title,
+        Local::now().format("%Y-%m-%d %H:%M"),
+        candidates.len()
+    );
+    for c in candidates {
+        let s = &c.scores;
+        let avg = (s.tech_base.score
+            + s.ai_leverage.score
+            + s.coachable.score
+            + s.grit.score
+            + s.fde_pm.score)
+            / 5.0;
+        let note = c.progress_summary.replace(['\n', '|'], " ");
+        md.push_str(&format!(
+            "| {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | **{:.1}** | {} | {} |\n",
+            c.name,
+            c.tier,
+            s.tech_base.score,
+            s.ai_leverage.score,
+            s.coachable.score,
+            s.grit.score,
+            s.fde_pm.score,
+            avg,
+            c.verdict,
+            if note.is_empty() { "—" } else { &note }
+        ));
+    }
+    md
+}

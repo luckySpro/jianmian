@@ -5,6 +5,8 @@ import type {
   AnalysisResult,
   AppConfig,
   AsrEventPayload,
+  AsrStatusPayload,
+  AudioSlicePayload,
   Candidate,
   CliToolStatus,
   ParsedResumeMeta,
@@ -94,6 +96,16 @@ export async function saveCandidates(candidates: Candidate[]): Promise<void> {
   if (isTauri()) await invoke("cmd_save_candidates", { candidates });
 }
 
+export async function createCandidate(
+  name: string,
+  age = "",
+  slot = "",
+  modeHint = "online"
+): Promise<Candidate> {
+  if (!isTauri()) throw new Error("请在桌面端新建候选人");
+  return invoke<Candidate>("cmd_create_candidate", { name, age, slot, modeHint });
+}
+
 export async function pickAndImportResumePdf(): Promise<Candidate | null> {
   if (!isTauri()) throw new Error("请在桌面端窗口中选择本地 PDF 简历");
   const selected = await open({
@@ -127,6 +139,59 @@ export async function exportMarkdownToFile(candidate: Candidate): Promise<string
   }
   await navigator.clipboard?.writeText(fullContent).catch(() => {});
   return "clipboard";
+}
+
+export async function pickJdFile(): Promise<{ path: string; text: string } | null> {
+  if (!isTauri()) throw new Error("请在桌面端选择本地岗位文件");
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "岗位需求文件", extensions: ["txt", "md", "pdf", "json"] }],
+  });
+  if (typeof selected === "string" && selected) {
+    const text = await invoke<string>("cmd_read_jd_file", { filePath: selected });
+    return { path: selected, text };
+  }
+  return null;
+}
+
+export async function parseJdToRubric(
+  cfg: AppConfig,
+  jdText: string,
+  pdfPath?: string | null
+): Promise<Rubric> {
+  if (!isTauri()) throw new Error("请在桌面端运行 AI 岗位拆解");
+  return invoke<Rubric>("cmd_parse_jd_to_rubric", {
+    cfg,
+    jdText,
+    pdfPath: pdfPath ?? null,
+  });
+}
+
+export async function exportLeaderboardToFile(
+  candidates: Candidate[],
+  rubric: Rubric
+): Promise<string | null> {
+  const md = isTauri()
+    ? await invoke<string>("cmd_export_leaderboard", { candidates, rubric })
+    : `# 候选人横向对比总榜\n\n共 ${candidates.length} 人`;
+  if (isTauri()) {
+    const target = await save({
+      defaultPath: `横向对比总榜_${rubric.role_title.replace(/[/\\:*?"<>|]/g, "_")}.md`,
+      filters: [{ name: "Markdown", extensions: ["md"] }],
+    });
+    if (target) {
+      await invoke("cmd_write_text_file", { filePath: target, content: md });
+      return target;
+    }
+    return null;
+  }
+  await navigator.clipboard?.writeText(md).catch(() => {});
+  return "clipboard";
+}
+
+export async function checkAgyAuth(cfg: AppConfig): Promise<string> {
+  if (!isTauri()) throw new Error("请在桌面端检测 AGY 登录态");
+  return invoke<string>("cmd_check_agy_auth", { cfg });
 }
 
 export async function testEngine(cfg: AppConfig): Promise<string> {
@@ -187,10 +252,11 @@ export async function vpClear(): Promise<void> {
 export async function asrStart(
   cfg: AppConfig,
   candidateId: string,
+  candidateName: string,
   mode: "single" | "dual"
 ): Promise<void> {
   if (!isTauri()) throw new Error("请在桌面端窗口中启动实时语音转写");
-  await invoke("cmd_asr_start", { cfg, candidateId, mode });
+  await invoke("cmd_asr_start", { cfg, candidateId, candidateName, mode });
 }
 
 export async function asrPushAudio(channel: string, pcmBase64: string): Promise<void> {
@@ -207,13 +273,17 @@ export async function asrStop(): Promise<string | null> {
 export async function subscribeAsrEvents(handlers: {
   onPartial: (p: AsrEventPayload) => void;
   onFinal: (p: AsrEventPayload) => void;
+  onStatus: (p: AsrStatusPayload) => void;
+  onAudioSlice: (p: AudioSlicePayload) => void;
   onError: (msg: string) => void;
 }): Promise<UnlistenFn[]> {
   if (!isTauri()) return [];
   const u1 = await listen<AsrEventPayload>("asr-partial", (e) => handlers.onPartial(e.payload));
   const u2 = await listen<AsrEventPayload>("asr-final", (e) => handlers.onFinal(e.payload));
-  const u3 = await listen<string>("asr-error", (e) => handlers.onError(e.payload));
-  return [u1, u2, u3];
+  const u3 = await listen<AsrStatusPayload>("asr-status", (e) => handlers.onStatus(e.payload));
+  const u4 = await listen<AudioSlicePayload>("audio-calibration", (e) => handlers.onAudioSlice(e.payload));
+  const u5 = await listen<string>("asr-error", (e) => handlers.onError(e.payload));
+  return [u1, u2, u3, u4, u5];
 }
 
 export async function setHudMode(enabled: boolean): Promise<void> {

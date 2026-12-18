@@ -59,13 +59,33 @@ fn cmd_save_candidates(candidates: Vec<Candidate>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn cmd_create_candidate(
+    name: String,
+    age: String,
+    slot: String,
+    mode_hint: String,
+) -> Result<Candidate, String> {
+    domain::create_candidate(&name, &age, &slot, &mode_hint)
+}
+
+#[tauri::command]
 fn cmd_import_resume_pdf(file_path: String) -> Result<Candidate, String> {
     domain::import_resume_pdf(&file_path)
 }
 
 #[tauri::command]
+fn cmd_read_jd_file(file_path: String) -> Result<String, String> {
+    domain::read_jd_file(&file_path)
+}
+
+#[tauri::command]
 fn cmd_export_markdown(candidate: Candidate) -> String {
     domain::export_candidate_markdown(&candidate)
+}
+
+#[tauri::command]
+fn cmd_export_leaderboard(candidates: Vec<Candidate>, rubric: Rubric) -> String {
+    domain::export_leaderboard_markdown(&candidates, &rubric)
 }
 
 #[tauri::command]
@@ -144,23 +164,41 @@ fn cmd_vp_clear() -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn cmd_parse_jd_to_rubric(
+    cfg: AppConfig,
+    jd_text: String,
+    pdf_path: Option<String>,
+) -> Result<Rubric, String> {
+    engine::parse_jd_to_rubric(&cfg, &jd_text, pdf_path.as_deref()).await
+}
+
+#[tauri::command]
+async fn cmd_check_agy_auth(cfg: AppConfig) -> Result<String, String> {
+    engine::check_agy_auth(&cfg).await
+}
+
+#[tauri::command]
 async fn cmd_asr_start(
     app: tauri::AppHandle,
     state: State<'_, AsrManager>,
     cfg: AppConfig,
     candidate_id: String,
+    candidate_name: String,
     mode: String,
 ) -> Result<(), String> {
-    state.start_mode(app, &cfg, &candidate_id, &mode).await
+    state
+        .start_mode(app, &cfg, &candidate_id, &candidate_name, &mode)
+        .await
 }
 
 #[tauri::command]
 async fn cmd_asr_push_audio(
+    app: tauri::AppHandle,
     state: State<'_, AsrManager>,
     channel: String,
     pcm_base64: String,
 ) -> Result<(), String> {
-    state.push_pcm_base64(&channel, &pcm_base64).await
+    state.push_pcm_base64(&app, &channel, &pcm_base64).await
 }
 
 #[tauri::command]
@@ -208,11 +246,16 @@ pub fn run() {
             cmd_save_rubric,
             cmd_load_candidates,
             cmd_save_candidates,
+            cmd_create_candidate,
             cmd_import_resume_pdf,
+            cmd_read_jd_file,
             cmd_export_markdown,
+            cmd_export_leaderboard,
             cmd_write_text_file,
             cmd_check_update_policy,
             cmd_test_engine,
+            cmd_check_agy_auth,
+            cmd_parse_jd_to_rubric,
             cmd_analyze_live,
             cmd_parse_resume_ai,
             cmd_generate_final_report,

@@ -121,6 +121,17 @@ export interface VoiceprintSummary {
   created_at: string;
 }
 
+export interface AsrStatusPayload {
+  running: boolean;
+  message: string;
+}
+
+export interface AudioSlicePayload {
+  candidate_id: string;
+  chunk_index: number;
+  signals: RadarSignal[];
+}
+
 export interface AsrEventPayload {
   channel: string;
   role: "interviewer" | "candidate" | string;

@@ -6,14 +6,19 @@ import {
   asrPushAudio,
   asrStart,
   asrStop,
+  checkAgyAuth,
+  createCandidate,
   detectLocalClis,
+  exportLeaderboardToFile,
   exportMarkdownToFile,
   generateFinalReport,
   loadCandidates,
   loadConfig,
   loadRubric,
+  parseJdToRubric,
   parseResumeAi,
   pickAndImportResumePdf,
+  pickJdFile,
   resetConfig,
   saveCandidates,
   saveConfig,
@@ -47,9 +52,20 @@ const generatingReport = ref(false);
 const analyzingAudio = ref(false);
 const testingEngine = ref(false);
 const detectingCli = ref(false);
+const parsingJd = ref(false);
 const analysisMeta = ref("");
+const asrStatusMsg = ref("");
 const testResult = ref("");
 const reportModalOpen = ref(false);
+const resumeModalOpen = ref(false);
+const newCandModalOpen = ref(false);
+const newCandName = ref("");
+const newCandAge = ref("");
+const newCandSlot = ref("");
+const newCandMode = ref<"online" | "offline">("online");
+const searchQuery = ref("");
+const jdPasteText = ref("");
+const jdPdfPath = ref<string | null>(null);
 const toast = ref("");
 
 const candidates = ref<Candidate[]>([]);
@@ -66,6 +82,17 @@ let unlisteners: Array<() => void> = [];
 let clockTimer: number | null = null;
 let autoTimer: number | null = null;
 let lastAnalyzedUttCount = 0;
+
+const filteredCandidates = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  if (!q) return candidates.value;
+  return candidates.value.filter(
+    (c) =>
+      c.name.toLowerCase().includes(q) ||
+      c.role_tag.toLowerCase().includes(q) ||
+      c.tier.toLowerCase().includes(q)
+  );
+});
 
 const currentCand = computed(
   () => candidates.value.find((c) => c.id === selectedId.value) ?? candidates.value[0] ?? null
@@ -177,7 +204,7 @@ async function startListening() {
         }
       );
     }
-    await asrStart(config.value, currentCand.value.id, audioMode.value);
+    await asrStart(config.value, currentCand.value.id, currentCand.value.name, audioMode.value);
     listening.value = true;
     elapsedSec.value = 0;
     partialText.value = "";
@@ -403,6 +430,105 @@ async function handleSaveRubric() {
   showToast("岗位标准 Rubric 已保存");
 }
 
+async function handleCreateCandidate() {
+  try {
+    const added = await createCandidate(
+      newCandName.value,
+      newCandAge.value,
+      newCandSlot.value,
+      newCandMode.value
+    );
+    candidates.value.unshift(added);
+    selectedId.value = added.id;
+    activeTab.value = "cockpit";
+    newCandModalOpen.value = false;
+    newCandName.value = "";
+    newCandAge.value = "";
+    newCandSlot.value = "";
+    showToast(`已新建候选人：${added.name}`);
+  } catch (e) {
+    showToast(`新建失败：${String(e)}`);
+  }
+}
+
+async function handlePickJdFile() {
+  try {
+    const res = await pickJdFile();
+    if (!res) return;
+    if (res.path.toLowerCase().endsWith(".json")) {
+      const parsed = JSON.parse(res.text) as Rubric;
+      if (parsed.role_title && Array.isArray(parsed.custom_questions)) {
+        rubric.value = parsed;
+        rubricQuestionsText.value = parsed.custom_questions.join("\n");
+        showToast("已导入 Rubric JSON 配置，请点击保存");
+        return;
+      }
+    }
+    jdPasteText.value = res.text;
+    jdPdfPath.value = res.path.toLowerCase().endsWith(".pdf") ? res.path : null;
+    showToast(
+      res.text.trim()
+        ? `已读取岗位文件，点击「AI 自动拆解」即可生成标准`
+        : `已选择 PDF 扫描件，点击「AI 自动拆解」将调用 agy 视觉识别`
+    );
+  } catch (e) {
+    showToast(`读取岗位文件失败：${String(e)}`);
+  }
+}
+
+async function handleParseJd() {
+  if (!config.value || parsingJd.value) return;
+  parsingJd.value = true;
+  try {
+    const parsed = await parseJdToRubric(config.value, jdPasteText.value, jdPdfPath.value);
+    rubric.value = parsed;
+    rubricQuestionsText.value = parsed.custom_questions.join("\n");
+    await saveRubric(parsed);
+    showToast(`已自动拆解并保存岗位标准：${parsed.role_title}`);
+  } catch (e) {
+    showToast(`拆解 JD 失败：${String(e)}`);
+  } finally {
+    parsingJd.value = false;
+  }
+}
+
+async function handleExportLeaderboard() {
+  if (!rubric.value) return;
+  try {
+    const res = await exportLeaderboardToFile(candidates.value, rubric.value);
+    if (res === "clipboard") showToast("横向对比总榜已复制到剪贴板");
+    else if (res) showToast(`总榜已保存到：${res}`);
+  } catch (e) {
+    showToast(`导出失败：${String(e)}`);
+  }
+}
+
+async function runCheckAgyAuth() {
+  if (!config.value) return;
+  testResult.value = "正在检测 AGY CLI 登录态…";
+  try {
+    const msg = await checkAgyAuth(config.value);
+    testResult.value = `AGY 登录态：${msg}`;
+    showToast("AGY 登录态正常");
+  } catch (e) {
+    testResult.value = String(e);
+    showToast("AGY 未登录或检测失败");
+  }
+}
+
+async function clearCurrentUtterances() {
+  if (!currentCand.value) return;
+  currentCand.value.utterances = [];
+  currentCand.value.signals = [];
+  currentCand.value.progress_summary = "";
+  await saveCandidates(candidates.value);
+  showToast("已清空当前候选人的对话记录");
+}
+
+async function persistScoreEdit() {
+  await saveCandidates(candidates.value);
+}
+
 async function handleImportPdf() {
   try {
     const added = await pickAndImportResumePdf();
@@ -523,6 +649,17 @@ onMounted(async () => {
       });
       await saveCandidates(candidates.value);
     },
+    onStatus: (p) => {
+      asrStatusMsg.value = p.message;
+    },
+    onAudioSlice: async (p) => {
+      const target = candidates.value.find((c) => c.id === p.candidate_id);
+      if (target && p.signals.length) {
+        target.signals = [...p.signals, ...target.signals].slice(0, 24);
+        await saveCandidates(candidates.value);
+        showToast(`原声对照复核完成（第 ${p.chunk_index} 段，新增 ${p.signals.length} 条）`);
+      }
+    },
     onError: (msg) => {
       showToast(msg);
     },
@@ -583,13 +720,14 @@ onBeforeUnmount(() => {
     <aside class="sidebar">
       <div class="brand-row">
         <span class="brand-title">Interview Copilot</span>
-        <span class="brand-ver">v0.2.1</span>
+        <span class="brand-ver">v0.3.0</span>
       </div>
 
       <div class="nav-group-label">今日候选人 ({{ candidates.length }})</div>
+      <input v-model="searchQuery" class="side-search" placeholder="搜索姓名或标签…" />
       <div class="cand-list">
         <div
-          v-for="c in candidates"
+          v-for="c in filteredCandidates"
           :key="c.id"
           class="nav-item"
           :class="{ active: activeTab === 'cockpit' && currentCand?.id === c.id }"
@@ -628,7 +766,10 @@ onBeforeUnmount(() => {
             <button v-else class="btn-mini" @click="activeTab = 'settings'">调阈值</button>
           </div>
         </div>
-        <button class="btn-dashed" @click="handleImportPdf">+ 导入 PDF 简历</button>
+        <div class="foot-row">
+          <button class="btn-dashed" @click="newCandModalOpen = true">+ 新建</button>
+          <button class="btn-dashed" @click="handleImportPdf">+ 导入 PDF</button>
+        </div>
         <div class="foot-row">
           <button class="btn-mini" @click="toggleHud">伴随浮窗</button>
           <button class="btn-mini" @click="toggleTheme">{{ config?.theme === "dark" ? "浅色" : "深色" }}</button>
@@ -679,6 +820,7 @@ onBeforeUnmount(() => {
                 <div class="muted-sm">{{ currentCand.summary }}</div>
               </div>
               <div style="display:flex;gap:6px;flex-shrink:0;">
+                <button class="btn-mini" @click="resumeModalOpen = true">完整简历</button>
                 <button class="btn-mini" :disabled="parsingResume" @click="runParseResumeAi">
                   {{ parsingResume ? "解析中…" : "AI 解析简历" }}
                 </button>
@@ -705,8 +847,14 @@ onBeforeUnmount(() => {
             <!-- 实时对话实录 -->
             <div class="doc-section">
               <div class="section-head">
-                <span class="section-cap" style="margin:0;">实时对话实录（点击角色可纠错）</span>
-                <button class="btn-mini" @click="swapAllRoles">角色全互换</button>
+                <span class="section-cap" style="margin:0;">
+                  实时对话实录（点击角色可纠错）
+                  <span v-if="asrStatusMsg" class="muted-xs" style="margin-left:8px;">· {{ asrStatusMsg }}</span>
+                </span>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn-mini" @click="swapAllRoles">角色全互换</button>
+                  <button class="btn-mini" @click="clearCurrentUtterances">清空</button>
+                </div>
               </div>
 
               <div v-if="partialText" class="partial-bar">
@@ -746,19 +894,25 @@ onBeforeUnmount(() => {
             </p>
 
             <div class="metric-list num">
-              <div
-                class="metric-row"
-                v-for="(item, label) in {
-                  '专业底子': currentCand.scores.tech_base,
-                  'AI 提效': currentCand.scores.ai_leverage,
-                  '可塑性': currentCand.scores.coachable,
-                  '抗压吃苦': currentCand.scores.grit,
-                  'FDE 潜质': currentCand.scores.fde_pm,
-                }"
-                :key="label"
-              >
-                <div class="metric-top"><span>{{ label }}</span><b>{{ item.score.toFixed(1) }}</b></div>
-                <div class="bar"><i :style="{ width: `${item.score * 10}%` }"></i></div>
+              <div class="metric-row">
+                <div class="metric-top"><span>专业底子</span><b>{{ currentCand.scores.tech_base.score.toFixed(1) }}</b></div>
+                <input v-model.number="currentCand.scores.tech_base.score" class="score-slider" type="range" min="1" max="10" step="0.5" @change="persistScoreEdit" />
+              </div>
+              <div class="metric-row">
+                <div class="metric-top"><span>AI 提效</span><b>{{ currentCand.scores.ai_leverage.score.toFixed(1) }}</b></div>
+                <input v-model.number="currentCand.scores.ai_leverage.score" class="score-slider" type="range" min="1" max="10" step="0.5" @change="persistScoreEdit" />
+              </div>
+              <div class="metric-row">
+                <div class="metric-top"><span>可塑性</span><b>{{ currentCand.scores.coachable.score.toFixed(1) }}</b></div>
+                <input v-model.number="currentCand.scores.coachable.score" class="score-slider" type="range" min="1" max="10" step="0.5" @change="persistScoreEdit" />
+              </div>
+              <div class="metric-row">
+                <div class="metric-top"><span>抗压吃苦</span><b>{{ currentCand.scores.grit.score.toFixed(1) }}</b></div>
+                <input v-model.number="currentCand.scores.grit.score" class="score-slider" type="range" min="1" max="10" step="0.5" @change="persistScoreEdit" />
+              </div>
+              <div class="metric-row">
+                <div class="metric-top"><span>FDE 潜质</span><b>{{ currentCand.scores.fde_pm.score.toFixed(1) }}</b></div>
+                <input v-model.number="currentCand.scores.fde_pm.score" class="score-slider" type="range" min="1" max="10" step="0.5" @change="persistScoreEdit" />
               </div>
             </div>
 
@@ -771,7 +925,7 @@ onBeforeUnmount(() => {
                   :disabled="analyzingAudio"
                   @click="runAudioCalibration"
                 >
-                  {{ analyzingAudio ? "精听中…" : "原声精听" }}
+                  {{ analyzingAudio ? "复核中…" : "重听对照复核" }}
                 </button>
               </div>
               <div v-if="!currentCand.signals.length" class="muted-xs">暂无核验或原声校准条目</div>
@@ -795,8 +949,13 @@ onBeforeUnmount(() => {
 
       <!-- 视图 2：横向对比总榜 -->
       <section v-else-if="activeTab === 'leaderboard'" class="page-pad">
-        <h2 class="page-h2">候选人横向对比总榜</h2>
-        <p class="muted-sm" style="margin-bottom: 18px;">按五维评分实时汇总，点击任意行直接进入面试驾驶舱。</p>
+        <div class="page-head-row">
+          <div>
+            <h2 class="page-h2">候选人横向对比总榜</h2>
+            <p class="muted-sm">按五维评分实时汇总，点击任意行直接进入面试驾驶舱。</p>
+          </div>
+          <button class="btn-primary-sm" @click="handleExportLeaderboard">导出汇总对比报告 (.md)</button>
+        </div>
         <div class="table-box">
           <table class="num">
             <thead>
@@ -824,9 +983,28 @@ onBeforeUnmount(() => {
         <div class="page-head-row">
           <div>
             <h2 class="page-h2">通用岗位标准（Rubric）</h2>
-            <p class="muted-sm">自动注入简历解析、15s 实时追问与 6 节终评报告。</p>
+            <p class="muted-sm">支持直接粘贴 JD 或导入岗位文件（TXT/MD/PDF/JSON），AI 自动拆解并注入简历解析与实时追问。</p>
           </div>
           <button class="btn-primary-sm" @click="handleSaveRubric">保存岗位标准</button>
+        </div>
+
+        <!-- 导入 / 粘贴岗位需求快速生成 -->
+        <div class="form-card" style="margin-bottom: 16px;">
+          <div class="section-head" style="margin:0;">
+            <span style="font-size:13px;font-weight:600;">从岗位需求（JD）快速生成</span>
+            <div style="display:flex;gap:8px;">
+              <button class="btn-mini" @click="handlePickJdFile">导入 JD 文件 (.txt/.md/.pdf)</button>
+              <button class="btn-primary-sm" :disabled="parsingJd" @click="handleParseJd">
+                {{ parsingJd ? "AI 拆解中…" : "AI 自动拆解为岗位标准" }}
+              </button>
+            </div>
+          </div>
+          <textarea
+            v-model="jdPasteText"
+            rows="4"
+            placeholder="直接粘贴从 Boss 直聘 / 飞书 / 微信复制的完整岗位 JD 文本，或点击右上角导入本地岗位文件…"
+            class="jd-input"
+          ></textarea>
         </div>
         <div class="form-card">
           <label class="field"><span>目标岗位</span><input v-model="rubric.role_title" /></label>
@@ -851,6 +1029,7 @@ onBeforeUnmount(() => {
             <button class="btn-mini" :disabled="testingEngine" @click="runTestEngine">
               {{ testingEngine ? "测试中…" : "测试引擎连通性" }}
             </button>
+            <button class="btn-mini" @click="runCheckAgyAuth">检测 AGY 登录态</button>
             <button class="btn-mini" @click="handleResetConfig">恢复默认</button>
             <button class="btn-primary-sm" @click="handleSaveConfig">保存配置</button>
           </div>
@@ -936,9 +1115,53 @@ onBeforeUnmount(() => {
               <span>单麦声纹匹配阈值（{{ config.vp_threshold.toFixed(2) }}，越高越严格）</span>
               <input v-model.number="config.vp_threshold" type="range" min="0.25" max="0.95" step="0.01" />
             </label>
+            <label class="field">
+              <span>Track B 自动原声对照复核（需 agy + ffmpeg）</span>
+              <label style="display:inline-flex;align-items:center;gap:8px;margin-top:6px;cursor:pointer;">
+                <input v-model="config.audio_analysis_enabled" type="checkbox" />
+                <span>每满切片时长自动对照 ASR 精听原声，停止时补完尾片</span>
+              </label>
+            </label>
           </div>
         </div>
       </section>
+    </div>
+  </div>
+
+  <!-- 完整简历弹窗 -->
+  <div v-if="resumeModalOpen && currentCand" class="modal-mask" @click.self="resumeModalOpen = false">
+    <div class="modal-box">
+      <div class="modal-head">
+        <b>完整简历 · {{ currentCand.name }}（{{ currentCand.tier }}）</b>
+        <button class="btn-mini" @click="resumeModalOpen = false">关闭</button>
+      </div>
+      <div style="padding:14px 20px;border-bottom:1px solid var(--border);font-size:12.5px;color:var(--text-2);">
+        <b>重点核查项：</b>{{ currentCand.focus_points.join(" ｜ ") || "暂无" }}
+      </div>
+      <pre class="report-pre">{{ currentCand.resume_text || "尚未提取到简历正文，可点击「AI 解析简历」识别扫描件。" }}</pre>
+    </div>
+  </div>
+
+  <!-- 新建空白候选人弹窗 -->
+  <div v-if="newCandModalOpen" class="modal-mask" @click.self="newCandModalOpen = false">
+    <div class="modal-box" style="max-width:440px;">
+      <div class="modal-head">
+        <b>新建候选人</b>
+        <button class="btn-mini" @click="newCandModalOpen = false">取消</button>
+      </div>
+      <div style="padding:18px;display:flex;flex-direction:column;gap:12px;">
+        <label class="field"><span>姓名（必填）</span><input v-model="newCandName" placeholder="例如：张明" /></label>
+        <label class="field"><span>年龄（可选）</span><input v-model="newCandAge" placeholder="例如：26岁" /></label>
+        <label class="field"><span>场次（可选）</span><input v-model="newCandSlot" placeholder="例如：14:00 线上" /></label>
+        <label class="field">
+          <span>面试形式</span>
+          <select v-model="newCandMode">
+            <option value="online">线上视频面试</option>
+            <option value="offline">线下会议室面试</option>
+          </select>
+        </label>
+        <button class="btn-primary-sm" style="margin-top:4px;padding:9px;" @click="handleCreateCandidate">创建并进入面试</button>
+      </div>
     </div>
   </div>
 
@@ -1170,6 +1393,15 @@ th { color: var(--text-3); font-size: 12px; }
 .toast {
   position: fixed; bottom: 20px; right: 24px; background: var(--text-1); color: var(--surface);
   padding: 9px 16px; border-radius: 10px; font-size: 12.5px; font-weight: 500; box-shadow: var(--shadow-card); z-index: 70;
+}
+.side-search {
+  width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
+  padding: 6px 9px; color: var(--text-1); font-size: 12px; outline: none; margin-bottom: 6px;
+}
+.score-slider { width: 100%; accent-color: var(--brand); cursor: pointer; }
+.jd-input {
+  width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  padding: 10px 12px; color: var(--text-1); font-family: inherit; font-size: 13px; outline: none; resize: vertical;
 }
 .truncate { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 </style>
