@@ -1,0 +1,347 @@
+use crate::cli_detect::find_binary;
+use crate::storage::{app_data_dir, atomic_write_json, read_json_or_default};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rubric {
+    pub role_title: String,
+    pub core_goal: String,
+    pub key_traits: String,
+    pub pragmatic_bar: String,
+    pub custom_questions: Vec<String>,
+    pub extra_notes: String,
+}
+
+impl Default for Rubric {
+    fn default() -> Self {
+        Self {
+            role_title: "AI 辅助全栈工程师 / 未来 FDE".to_string(),
+            core_goal: "培养能熟练驾驭 AI 编程工具的全栈交付工程师，未来具备 FDE（前线部署与客户沟通）及项目管理潜力。".to_string(),
+            key_traits: "听话（可塑性高、尊重拍板、执行力强）、能吃苦（抗压、接受客户现场短期驻场与救火）、诚实不硬编。".to_string(),
+            pragmatic_bar: "不追求即插即用大牛，接受简历适度润色，重在真实工程底子、AI 使用深度与培养潜力。".to_string(),
+            custom_questions: vec![
+                "平时用哪些 AI 编程工具？有没有用过 Claude Code / Codex / Cursor 等 Agent 工具或 CLI？".to_string(),
+                "每月自己在 AI 工具上花多少钱？主要订阅哪家？".to_string(),
+                "你觉得 AI 给你提效了百分之多少或几倍？最近抓出过 AI 生成代码的什么隐蔽坑？".to_string(),
+                "能否接受项目交付期间 1–2 个月左右的短期出差或客户现场驻场？".to_string(),
+            ],
+            extra_notes: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DimensionScore {
+    pub score: f32,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FiveScores {
+    pub tech_base: DimensionScore,
+    pub ai_leverage: DimensionScore,
+    pub coachable: DimensionScore,
+    pub grit: DimensionScore,
+    pub fde_pm: DimensionScore,
+}
+
+impl Default for FiveScores {
+    fn default() -> Self {
+        let def = || DimensionScore {
+            score: 6.0,
+            note: "待考察".to_string(),
+        };
+        Self {
+            tech_base: def(),
+            ai_leverage: def(),
+            coachable: def(),
+            grit: def(),
+            fde_pm: def(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Utterance {
+    pub id: String,
+    pub role: String, // "interviewer" | "candidate"
+    pub text: String,
+    pub ts: String,
+    pub audio_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestedQuestion {
+    pub category: String,
+    pub question: String,
+    pub why: String,
+    pub asked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadarSignal {
+    pub kind: String, // "ok" | "warn" | "danger"
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Candidate {
+    pub id: String,
+    pub name: String,
+    pub age: String,
+    pub slot: String,
+    pub mode_hint: String, // "online" | "offline"
+    pub tier: String,
+    pub role_tag: String,
+    pub summary: String,
+    pub verdict: String,
+    pub focus_points: Vec<String>,
+    pub scores: FiveScores,
+    pub next_questions: Vec<SuggestedQuestion>,
+    pub signals: Vec<RadarSignal>,
+    pub utterances: Vec<Utterance>,
+    pub resume_text: String,
+}
+
+fn rubric_path() -> Result<PathBuf, String> {
+    Ok(app_data_dir()?.join("rubric.json"))
+}
+
+fn candidates_path() -> Result<PathBuf, String> {
+    Ok(app_data_dir()?.join("candidates.json"))
+}
+
+pub fn load_rubric() -> Result<Rubric, String> {
+    Ok(read_json_or_default(&rubric_path()?))
+}
+
+pub fn save_rubric(rubric: Rubric) -> Result<Rubric, String> {
+    atomic_write_json(&rubric_path()?, &rubric)?;
+    Ok(rubric)
+}
+
+pub fn demo_candidates() -> Vec<Candidate> {
+    vec![
+        Candidate {
+            id: "demo-1".to_string(),
+            name: "林知行".to_string(),
+            age: "26岁".to_string(),
+            slot: "14:00 线上".to_string(),
+            mode_hint: "online".to_string(),
+            tier: "A+".to_string(),
+            role_tag: "高频 Agent 实战派".to_string(),
+            summary: "3 年全栈开发经验，近期独立用 Claude Code + Rust/Vue 交付企业内部工具，需重点核查高并发排障深度与驻场意愿。".to_string(),
+            verdict: "强烈推荐".to_string(),
+            focus_points: vec![
+                "AI 代码排坑真实案例".to_string(),
+                "独立架构权衡".to_string(),
+                "1–2月驻场接受度".to_string(),
+            ],
+            scores: FiveScores {
+                tech_base: DimensionScore { score: 8.5, note: "排障逻辑扎实".to_string() },
+                ai_leverage: DimensionScore { score: 9.0, note: "深度自费实战".to_string() },
+                coachable: DimensionScore { score: 8.0, note: "务实不硬编".to_string() },
+                grit: DimensionScore { score: 8.5, note: "有驻场经验".to_string() },
+                fde_pm: DimensionScore { score: 7.5, note: "待追问沟通".to_string() },
+            },
+            next_questions: vec![
+                SuggestedQuestion {
+                    category: "FDE 潜质 · 客户沟通".to_string(),
+                    question: "在银行现场封闭开发那次，客户临时改需求但工期不延，你当时怎么跟甲方和老板对齐的？".to_string(),
+                    why: "验证真实沟通抗压能力与向上管理意识".to_string(),
+                    asked: false,
+                },
+                SuggestedQuestion {
+                    category: "专业抽检 · 工程底子".to_string(),
+                    question: "你刚才说改了 WAL 模式和写队列，如果进程突然断电，队列里还没落盘的数据怎么保证不丢？".to_string(),
+                    why: "排除背八股，确认真正踩过持久化的坑".to_string(),
+                    asked: false,
+                },
+            ],
+            signals: vec![
+                RadarSignal {
+                    kind: "ok".to_string(),
+                    title: "语气可信度高（原声校准）".to_string(),
+                    detail: "回答驻场与排坑细节语速平稳，无停顿编造感。".to_string(),
+                },
+                RadarSignal {
+                    kind: "warn".to_string(),
+                    title: "待核实 · 简历夸大风险".to_string(),
+                    detail: "「主导千人级系统重构」尚未展开，建议核实个人实际职责占比。".to_string(),
+                },
+            ],
+            utterances: vec![
+                Utterance {
+                    id: "u1".to_string(),
+                    role: "interviewer".to_string(),
+                    text: "你平时用 Claude Code 或者 Cursor 比较多？大概每个月在 AI 工具上自己花多少钱，最近抓出过它什么隐蔽的坑？".to_string(),
+                    ts: "14:06:12".to_string(),
+                    audio_note: None,
+                },
+                Utterance {
+                    id: "u2".to_string(),
+                    role: "candidate".to_string(),
+                    text: "我主力是 Claude Code 配 Cursor，每月大概自己花 100 多美金。上周做 SQLite 并发写入时，AI 默认帮我加了个全局互斥锁，结果把异步运行时阻塞死了，后来我查日志改成 WAL 模式加独立写队列才解决。".to_string(),
+                    ts: "14:06:38".to_string(),
+                    audio_note: Some("原声已校准 WAL".to_string()),
+                },
+                Utterance {
+                    id: "u3".to_string(),
+                    role: "interviewer".to_string(),
+                    text: "如果接下来有个项目需要去客户现场驻场一两个月，配合客户一起救火和上线，你这边能接受吗？".to_string(),
+                    ts: "14:07:15".to_string(),
+                    audio_note: None,
+                },
+                Utterance {
+                    id: "u4".to_string(),
+                    role: "candidate".to_string(),
+                    text: "可以的，之前在上一家也去过两次银行客户现场封闭开发，只要提前一周说一声安排好家里就行。".to_string(),
+                    ts: "14:07:41".to_string(),
+                    audio_note: None,
+                },
+            ],
+            resume_text: "林知行 | 26岁 | 3年全栈开发经验（Rust / TypeScript / Vue / Python）...".to_string(),
+        },
+        Candidate {
+            id: "demo-2".to_string(),
+            name: "陈思远".to_string(),
+            age: "28岁".to_string(),
+            slot: "15:30 线下".to_string(),
+            mode_hint: "offline".to_string(),
+            tier: "A-".to_string(),
+            role_tag: "后端转全栈 · 扎实型".to_string(),
+            summary: "5 年 Go/Java 后端经验，近期开始用 Cursor 补齐前端能力，抗压能力强。".to_string(),
+            verdict: "重点推进".to_string(),
+            focus_points: vec!["前端交付独立性".to_string(), "AI 提效真实深度".to_string()],
+            scores: FiveScores {
+                tech_base: DimensionScore { score: 8.0, note: "后端基础稳".to_string() },
+                ai_leverage: DimensionScore { score: 7.0, note: "刚起步用 Agent".to_string() },
+                coachable: DimensionScore { score: 7.5, note: "沟通直接".to_string() },
+                grit: DimensionScore { score: 8.0, note: "能扛上线压力".to_string() },
+                fde_pm: DimensionScore { score: 7.0, note: "有跨团队协作".to_string() },
+            },
+            next_questions: vec![SuggestedQuestion {
+                category: "AI 真伪".to_string(),
+                question: "你用 Cursor 写前端时，遇到样式错乱或状态同步 Bug 一般怎么让它修？".to_string(),
+                why: "判断是否具备驾驭 AI 跨栈排障的能力".to_string(),
+                asked: false,
+            }],
+            signals: vec![],
+            utterances: vec![],
+            resume_text: String::new(),
+        },
+    ]
+}
+
+pub fn load_candidates() -> Result<Vec<Candidate>, String> {
+    let path = candidates_path()?;
+    if !path.is_file() {
+        let initial = demo_candidates();
+        atomic_write_json(&path, &initial)?;
+        return Ok(initial);
+    }
+    Ok(read_json_or_default(&path))
+}
+
+pub fn save_candidates(list: &[Candidate]) -> Result<(), String> {
+    atomic_write_json(&candidates_path()?, &list)
+}
+
+/// 从本地 PDF 文件导入候选人（优先调用 pdftotext 提取文本层）
+pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
+    let path = Path::new(file_path);
+    if !path.is_file() {
+        return Err("所选 PDF 文件不存在".to_string());
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("新候选人")
+        .to_string();
+
+    let extracted = if let Some(bin) = find_binary("pdftotext") {
+        Command::new(bin)
+            .args(["-layout", file_path, "-"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let cand = Candidate {
+        id: format!("c-{}", &Uuid::new_v4().to_string()[..8]),
+        name: stem.chars().take(24).collect(),
+        age: String::new(),
+        slot: Local::now().format("%m-%d %H:%M").to_string(),
+        mode_hint: "online".to_string(),
+        tier: "B+".to_string(),
+        role_tag: if extracted.is_empty() {
+            "扫描件 · 待视觉解析".to_string()
+        } else {
+            "已导入 · 待面评".to_string()
+        },
+        summary: if extracted.is_empty() {
+            "已导入 PDF（未检测到文本层，可在配置 AGY CLI 后一键视觉识别）。".to_string()
+        } else {
+            extracted.chars().take(120).collect()
+        },
+        verdict: "待面试".to_string(),
+        focus_points: vec!["核查简历核心项目真实职责".to_string(), "考察 AI 工具使用深度".to_string()],
+        scores: FiveScores::default(),
+        next_questions: vec![SuggestedQuestion {
+            category: "开场抽检".to_string(),
+            question: "挑一个你简历里最有成就感的项目，讲讲你在里面亲手解决的最难的一个问题。".to_string(),
+            why: "快速建立技术基准线".to_string(),
+            asked: false,
+        }],
+        signals: vec![],
+        utterances: vec![],
+        resume_text: extracted,
+    };
+
+    let mut list = load_candidates()?;
+    list.insert(0, cand.clone());
+    save_candidates(&list)?;
+    Ok(cand)
+}
+
+pub fn export_candidate_markdown(cand: &Candidate) -> String {
+    let avg = (cand.scores.tech_base.score
+        + cand.scores.ai_leverage.score
+        + cand.scores.coachable.score
+        + cand.scores.grit.score
+        + cand.scores.fde_pm.score)
+        / 5.0;
+
+    let mut md = format!(
+        "# 面试纪要：{}\n\n- **场次**：{}\n- **初步评级**：{}（{}）\n- **当前定性**：{}（五维均分 {:.1}）\n\n## 五维评分\n- 专业底子：{:.1}（{}）\n- AI 提效：{:.1}（{}）\n- 可塑性：{:.1}（{}）\n- 抗压吃苦：{:.1}（{}）\n- FDE 潜质：{:.1}（{}）\n\n## 完整逐字稿\n",
+        cand.name,
+        cand.slot,
+        cand.tier,
+        cand.role_tag,
+        cand.verdict,
+        avg,
+        cand.scores.tech_base.score, cand.scores.tech_base.note,
+        cand.scores.ai_leverage.score, cand.scores.ai_leverage.note,
+        cand.scores.coachable.score, cand.scores.coachable.note,
+        cand.scores.grit.score, cand.scores.grit.note,
+        cand.scores.fde_pm.score, cand.scores.fde_pm.note,
+    );
+
+    if cand.utterances.is_empty() {
+        md.push_str("（暂无对话记录）\n");
+    } else {
+        for u in &cand.utterances {
+            let role = if u.role == "interviewer" { "面试官" } else { &cand.name };
+            md.push_str(&format!("- `[{}]` **{}**：{}\n", u.ts, role, u.text));
+        }
+    }
+    md
+}
