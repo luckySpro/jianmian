@@ -74,6 +74,45 @@ fn cmd_import_resume_pdf_to_position(
 }
 
 #[tauri::command]
+fn cmd_import_resumes_batch(
+    position_id: String,
+    file_paths: Vec<String>,
+) -> Result<Vec<Candidate>, String> {
+    domain::import_resumes_batch(&position_id, &file_paths)
+}
+
+#[tauri::command]
+fn cmd_replace_candidate_pdf(
+    position_id: String,
+    candidate_id: String,
+    file_path: String,
+) -> Result<Candidate, String> {
+    domain::replace_candidate_pdf(&position_id, &candidate_id, &file_path)
+}
+
+#[tauri::command]
+fn cmd_open_file_in_os(file_path: String) -> Result<(), String> {
+    let p = std::path::Path::new(&file_path);
+    if !p.is_file() {
+        return Err("原始文件不存在或已被移动".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(p).status();
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "start", "", &file_path])
+        .status();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(p).status();
+
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("系统打开文件失败（exit {:?}）", s.code())),
+        Err(e) => Err(format!("无法调用系统阅读器：{e}")),
+    }
+}
+
+#[tauri::command]
 fn cmd_export_candidate_file(
     candidate: Candidate,
     rubric: Rubric,
@@ -301,6 +340,9 @@ pub fn run() {
             cmd_create_position,
             cmd_create_candidate_in_position,
             cmd_import_resume_pdf_to_position,
+            cmd_import_resumes_batch,
+            cmd_replace_candidate_pdf,
+            cmd_open_file_in_os,
             cmd_export_candidate_file,
             cmd_export_position_file,
             cmd_load_rubric,

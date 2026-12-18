@@ -15,9 +15,11 @@ import {
   generateFinalReport,
   loadConfig,
   loadPositions,
+  openFileInOs,
   parseJdToRubric,
   parseResumeAi,
-  pickAndImportResumePdfToPosition,
+  pickAndImportResumesToPosition,
+  pickAndReplaceCandidatePdf,
   pickJdFile,
   resetConfig,
   saveConfig,
@@ -65,6 +67,8 @@ const asrStatusMsg = ref("");
 const testResult = ref("");
 const reportModalOpen = ref(false);
 const resumeModalOpen = ref(false);
+const editCandModalOpen = ref(false);
+const editCandTargetPosId = ref("");
 const newCandModalOpen = ref(false);
 const newPosModalOpen = ref(false);
 const newPosTitle = ref("");
@@ -158,6 +162,9 @@ async function deletePositionNode(pos: Position) {
     showToast("至少需保留一个岗位节点");
     return;
   }
+  if (!window.confirm(`确定删除岗位「${pos.title}」及其下 ${pos.candidates.length} 份简历记录吗？`)) {
+    return;
+  }
   const idx = positions.value.findIndex((p) => p.id === pos.id);
   if (idx !== -1) {
     positions.value.splice(idx, 1);
@@ -165,6 +172,71 @@ async function deletePositionNode(pos: Position) {
     if (positions.value[0]) selectPosition(positions.value[0]);
     showToast(`已删除岗位：${pos.title}`);
   }
+}
+
+function openResumeFor(pos: Position, cand: Candidate) {
+  selectCandidateNode(pos, cand);
+  resumeModalOpen.value = true;
+}
+
+function openEditFor(pos: Position, cand: Candidate) {
+  selectCandidateNode(pos, cand);
+  editCandTargetPosId.value = pos.id;
+  editCandModalOpen.value = true;
+}
+
+async function saveEditCandidate() {
+  if (!currentPos.value || !currentCand.value) return;
+  const srcPos = currentPos.value;
+  const cand = currentCand.value;
+  if (editCandTargetPosId.value && editCandTargetPosId.value !== srcPos.id) {
+    const dstPos = positions.value.find((p) => p.id === editCandTargetPosId.value);
+    if (dstPos) {
+      const idx = srcPos.candidates.findIndex((c) => c.id === cand.id);
+      if (idx !== -1) {
+        srcPos.candidates.splice(idx, 1);
+        dstPos.expanded = true;
+        dstPos.candidates.unshift(cand);
+        selectedPosId.value = dstPos.id;
+        rubricQuestionsText.value = dstPos.rubric.custom_questions.join("\n");
+      }
+    }
+  }
+  await persistAllPositions();
+  editCandModalOpen.value = false;
+  showToast(`已保存候选人信息：${cand.name}`);
+}
+
+async function handleOpenOriginalPdf() {
+  if (!currentCand.value?.resume_pdf) {
+    showToast("该候选人未关联原始 PDF 文件，可点击「替换/补传 PDF」上传");
+    return;
+  }
+  try {
+    await openFileInOs(currentCand.value.resume_pdf);
+  } catch (e) {
+    showToast(String(e));
+  }
+}
+
+async function handleReplacePdf() {
+  if (!currentPos.value || !currentCand.value) return;
+  try {
+    const updated = await pickAndReplaceCandidatePdf(currentPos.value.id, currentCand.value.id);
+    if (updated) {
+      currentCand.value.resume_pdf = updated.resume_pdf;
+      currentCand.value.resume_text = updated.resume_text;
+      await persistAllPositions();
+      showToast("已替换简历 PDF 并重新提取文本");
+    }
+  } catch (e) {
+    showToast(`替换 PDF 失败：${String(e)}`);
+  }
+}
+
+async function saveResumeTextEdit() {
+  await persistAllPositions();
+  showToast("简历正文修改已保存");
 }
 
 const activeQuestion = computed(() => {
@@ -624,28 +696,43 @@ async function handleImportPdf(targetPos?: Position) {
   const pos = targetPos ?? currentPos.value;
   if (!pos) return;
   try {
-    const added = await pickAndImportResumePdfToPosition(pos.id);
-    if (added) {
+    const addedList = await pickAndImportResumesToPosition(pos.id);
+    if (addedList.length) {
       pos.expanded = true;
-      pos.candidates.unshift(added);
-      selectCandidateNode(pos, added);
-      showToast(`已上传至「${pos.title}」：${added.name}，正在尝试 AI 解析手卡…`);
-      await runParseResumeAi();
+      for (const added of addedList) {
+        pos.candidates.unshift(added);
+      }
+      selectCandidateNode(pos, addedList[0]);
+      if (addedList.length === 1) {
+        showToast(`已上传至「${pos.title}」：${addedList[0].name}，正在尝试 AI 解析手卡…`);
+        await runParseResumeAi();
+      } else {
+        showToast(`已批量导入 ${addedList.length} 份简历到「${pos.title}」`);
+      }
     }
   } catch (e) {
     showToast(`导入失败：${String(e)}`);
   }
 }
 
+async function deleteCandidateNode(pos: Position, cand: Candidate) {
+  if (!window.confirm(`确定从「${pos.title}」中删除简历/候选人「${cand.name}」吗？`)) {
+    return;
+  }
+  const idx = pos.candidates.findIndex((c) => c.id === cand.id);
+  if (idx !== -1) {
+    pos.candidates.splice(idx, 1);
+    if (selectedId.value === cand.id) {
+      selectedId.value = pos.candidates[0]?.id ?? "";
+    }
+    await persistAllPositions();
+    showToast(`已删除简历：${cand.name}`);
+  }
+}
+
 async function deleteCurrentCandidate() {
   if (!currentPos.value || !currentCand.value) return;
-  const idx = currentPos.value.candidates.findIndex((c) => c.id === currentCand.value?.id);
-  if (idx !== -1) {
-    const removed = currentPos.value.candidates.splice(idx, 1)[0];
-    selectedId.value = currentPos.value.candidates[0]?.id ?? "";
-    await persistAllPositions();
-    showToast(`已移除候选人：${removed.name}`);
-  }
+  await deleteCandidateNode(currentPos.value, currentCand.value);
 }
 
 async function markAsked() {
@@ -801,7 +888,7 @@ onBeforeUnmount(() => {
     <aside class="sidebar">
       <div class="brand-row">
         <span class="brand-title">Interview Copilot</span>
-        <span class="brand-ver">v0.4.0</span>
+        <span class="brand-ver">v0.4.1</span>
       </div>
 
       <div class="tree-head">
@@ -822,14 +909,15 @@ onBeforeUnmount(() => {
             </button>
             <span class="truncate tree-pos-title" :title="pos.title">{{ pos.title }}</span>
             <span class="tree-pos-actions">
-              <button class="tree-icon" title="上传简历 PDF 到此岗位" @click.stop="handleImportPdf(pos)">+</button>
+              <button class="tree-icon" title="批量上传 PDF 简历到此岗位" @click.stop="handleImportPdf(pos)">+</button>
               <button class="tree-icon" title="编辑此岗位标准 Rubric / JD" @click.stop="selectPosition(pos, true)">标准</button>
+              <button v-if="positions.length > 1" class="tree-icon danger" title="删除此岗位" @click.stop="deletePositionNode(pos)">×</button>
             </span>
           </div>
 
           <div v-if="pos.expanded" class="tree-children">
             <div v-if="!filteredForPos(pos).length" class="tree-empty">
-              暂无简历，点上方「+」上传
+              暂无简历，点上方「+」批量上传
             </div>
             <div
               v-for="c in filteredForPos(pos)"
@@ -839,7 +927,14 @@ onBeforeUnmount(() => {
               @click="selectCandidateNode(pos, c)"
             >
               <span class="truncate">{{ c.resume_pdf ? "📄 " : "" }}{{ c.name }}</span>
-              <span class="tier-pill num">{{ c.tier }}</span>
+              <span class="tree-child-right">
+                <span class="tier-pill num">{{ c.tier }}</span>
+                <span class="tree-child-ops">
+                  <button class="tree-icon" title="查看简历" @click.stop="openResumeFor(pos, c)">看</button>
+                  <button class="tree-icon" title="编辑信息/移动岗位" @click.stop="openEditFor(pos, c)">改</button>
+                  <button class="tree-icon danger" title="删除此简历" @click.stop="deleteCandidateNode(pos, c)">×</button>
+                </span>
+              </span>
             </div>
           </div>
         </div>
@@ -933,11 +1028,12 @@ onBeforeUnmount(() => {
                 <div class="muted-sm">{{ currentCand.summary }}</div>
               </div>
               <div style="display:flex;gap:6px;flex-shrink:0;">
-                <button class="btn-mini" @click="resumeModalOpen = true">完整简历</button>
+                <button class="btn-mini" @click="resumeModalOpen = true">查看简历</button>
+                <button class="btn-mini" @click="currentPos && openEditFor(currentPos, currentCand)">编辑</button>
                 <button class="btn-mini" :disabled="parsingResume" @click="runParseResumeAi">
                   {{ parsingResume ? "解析中…" : "AI 解析简历" }}
                 </button>
-                <button class="btn-mini" @click="deleteCurrentCandidate">移除</button>
+                <button class="btn-mini" @click="deleteCurrentCandidate">删除</button>
               </div>
             </div>
 
@@ -1260,17 +1356,66 @@ onBeforeUnmount(() => {
     </div>
   </div>
 
-  <!-- 完整简历弹窗 -->
+  <!-- 完整简历查看 / 编辑 / 打开原 PDF 弹窗 -->
   <div v-if="resumeModalOpen && currentCand" class="modal-mask" @click.self="resumeModalOpen = false">
     <div class="modal-box">
       <div class="modal-head">
-        <b>完整简历 · {{ currentCand.name }}（{{ currentCand.tier }}）</b>
-        <button class="btn-mini" @click="resumeModalOpen = false">关闭</button>
+        <b>简历详情 · {{ currentCand.name }}（{{ currentCand.tier }}）</b>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button v-if="currentCand.resume_pdf" class="btn-primary-sm" @click="handleOpenOriginalPdf">打开原 PDF</button>
+          <button class="btn-mini" @click="handleReplacePdf">{{ currentCand.resume_pdf ? "替换 PDF" : "补传 PDF" }}</button>
+          <button class="btn-mini" :disabled="parsingResume" @click="runParseResumeAi">{{ parsingResume ? "解析中…" : "AI 重解析" }}</button>
+          <button class="btn-mini" @click="saveResumeTextEdit">保存正文</button>
+          <button class="btn-mini" @click="resumeModalOpen = false">关闭</button>
+        </div>
       </div>
-      <div style="padding:14px 20px;border-bottom:1px solid var(--border);font-size:12.5px;color:var(--text-2);">
-        <b>重点核查项：</b>{{ currentCand.focus_points.join(" ｜ ") || "暂无" }}
+      <div style="padding:12px 18px;border-bottom:1px solid var(--border);font-size:12px;color:var(--text-2);display:flex;flex-direction:column;gap:4px;">
+        <div><b>重点核查项：</b>{{ currentCand.focus_points.join(" ｜ ") || "暂无" }}</div>
+        <div v-if="currentCand.resume_pdf" class="muted-xs truncate"><b>本地原件：</b>{{ currentCand.resume_pdf }}</div>
       </div>
-      <pre class="report-pre">{{ currentCand.resume_text || "尚未提取到简历正文，可点击「AI 解析简历」识别扫描件。" }}</pre>
+      <textarea
+        v-model="currentCand.resume_text"
+        class="resume-editor"
+        placeholder="尚未提取到简历正文，可点击上方「补传 PDF」或「AI 重解析」，也可直接粘贴简历文本…"
+      ></textarea>
+    </div>
+  </div>
+
+  <!-- 编辑候选人信息 / 跨岗位移动弹窗 -->
+  <div v-if="editCandModalOpen && currentCand" class="modal-mask" @click.self="editCandModalOpen = false">
+    <div class="modal-box" style="max-width:480px;">
+      <div class="modal-head">
+        <b>编辑候选人 · {{ currentCand.name }}</b>
+        <button class="btn-mini" @click="editCandModalOpen = false">取消</button>
+      </div>
+      <div style="padding:18px;display:flex;flex-direction:column;gap:11px;overflow-y:auto;">
+        <div class="grid-2">
+          <label class="field"><span>姓名</span><input v-model="currentCand.name" /></label>
+          <label class="field"><span>年龄</span><input v-model="currentCand.age" /></label>
+          <label class="field">
+            <span>初评等级</span>
+            <select v-model="currentCand.tier">
+              <option v-for="t in ['S','A+','A','A-','B+','B','B-','C']" :key="t" :value="t">{{ t }}</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>当前定性</span>
+            <select v-model="currentCand.verdict">
+              <option v-for="v in ['强烈推荐','重点推进','继续追问','待面试','谨慎/淘汰']" :key="v" :value="v">{{ v }}</option>
+            </select>
+          </label>
+        </div>
+        <label class="field"><span>画像标签</span><input v-model="currentCand.role_tag" /></label>
+        <label class="field"><span>场次备注</span><input v-model="currentCand.slot" /></label>
+        <label class="field"><span>初评摘要</span><textarea v-model="currentCand.summary" rows="2"></textarea></label>
+        <label class="field">
+          <span>所属岗位（支持跨岗位移动）</span>
+          <select v-model="editCandTargetPosId">
+            <option v-for="p in positions" :key="p.id" :value="p.id">{{ p.title }}</option>
+          </select>
+        </label>
+        <button class="btn-primary-sm" style="margin-top:4px;padding:9px;" @click="saveEditCandidate">保存修改</button>
+      </div>
     </div>
   </div>
 
@@ -1573,6 +1718,16 @@ th { color: var(--text-3); font-size: 12px; }
   font-size: 10.5px; padding: 1px 5px; border-radius: 5px; cursor: pointer;
 }
 .tree-icon:hover { color: var(--brand); border-color: var(--brand); }
+.tree-icon.danger:hover { color: var(--danger); border-color: var(--danger); }
+.tree-child-right { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.tree-child-ops { display: none; gap: 2px; }
+.tree-child:hover .tree-child-ops, .tree-child.active .tree-child-ops { display: inline-flex; }
+.tree-child:hover .tier-pill { display: none; }
+.resume-editor {
+  flex: 1; min-height: 360px; border: none; outline: none; resize: none;
+  padding: 16px 20px; background: var(--surface); color: var(--text-1);
+  font-family: var(--font); font-size: 13px; line-height: 1.7;
+}
 .tree-children {
   margin-left: 14px; padding-left: 8px; border-left: 1px solid var(--border);
   display: flex; flex-direction: column; gap: 2px;

@@ -676,3 +676,60 @@ pub fn import_resume_pdf_to_position(
     save_positions(&list)?;
     Ok(cand)
 }
+
+/// 为已有候选人补传或替换 PDF 简历并重新提取文本层
+pub fn replace_candidate_pdf(
+    position_id: &str,
+    candidate_id: &str,
+    file_path: &str,
+) -> Result<Candidate, String> {
+    let path = Path::new(file_path);
+    if !path.is_file() {
+        return Err("所选 PDF 文件不存在".to_string());
+    }
+    let extracted = if let Some(bin) = find_binary("pdftotext") {
+        Command::new(bin)
+            .args(["-layout", file_path, "-"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let mut list = load_positions()?;
+    let pos = list
+        .iter_mut()
+        .find(|p| p.id == position_id)
+        .ok_or_else(|| "未找到目标岗位".to_string())?;
+    let cand = pos
+        .candidates
+        .iter_mut()
+        .find(|c| c.id == candidate_id)
+        .ok_or_else(|| "未找到目标候选人".to_string())?;
+    cand.resume_pdf = file_path.to_string();
+    if !extracted.is_empty() {
+        cand.resume_text = extracted;
+    }
+    let updated = cand.clone();
+    save_positions(&list)?;
+    Ok(updated)
+}
+
+/// 批量导入多份 PDF 简历到指定岗位
+pub fn import_resumes_batch(
+    position_id: &str,
+    file_paths: &[String],
+) -> Result<Vec<Candidate>, String> {
+    let mut added = Vec::new();
+    for fp in file_paths {
+        if let Ok(c) = import_resume_pdf_to_position(position_id, fp) {
+            added.push(c);
+        }
+    }
+    if added.is_empty() {
+        return Err("未能导入任何有效 PDF 文件".to_string());
+    }
+    Ok(added)
+}

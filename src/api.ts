@@ -114,21 +114,45 @@ export async function createCandidateInPosition(
   });
 }
 
-export async function pickAndImportResumePdfToPosition(
+export async function pickAndImportResumesToPosition(
   positionId: string
-): Promise<Candidate | null> {
+): Promise<Candidate[]> {
   if (!isTauri()) throw new Error("请在桌面端窗口中选择本地 PDF 简历");
+  const selected = await open({
+    multiple: true,
+    filters: [{ name: "PDF 简历（支持多选）", extensions: ["pdf"] }],
+  });
+  if (!selected) return [];
+  const filePaths = Array.isArray(selected) ? selected : [selected];
+  if (!filePaths.length) return [];
+  return invoke<Candidate[]>("cmd_import_resumes_batch", {
+    positionId,
+    filePaths,
+  });
+}
+
+export async function pickAndReplaceCandidatePdf(
+  positionId: string,
+  candidateId: string
+): Promise<Candidate | null> {
+  if (!isTauri()) throw new Error("请在桌面端替换简历 PDF");
   const selected = await open({
     multiple: false,
     filters: [{ name: "PDF 简历", extensions: ["pdf"] }],
   });
   if (typeof selected === "string" && selected) {
-    return invoke<Candidate>("cmd_import_resume_pdf_to_position", {
+    return invoke<Candidate>("cmd_replace_candidate_pdf", {
       positionId,
+      candidateId,
       filePath: selected,
     });
   }
   return null;
+}
+
+export async function openFileInOs(filePath: string): Promise<void> {
+  if (!isTauri()) throw new Error("请在桌面端打开本地文件");
+  await invoke("cmd_open_file_in_os", { filePath });
 }
 
 const FORMAT_META: Record<ExportFormat, { name: string; ext: string }> = {
