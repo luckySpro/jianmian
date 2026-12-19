@@ -43,8 +43,12 @@ import type {
 } from "./types";
 
 type TabId = "cockpit" | "leaderboard" | "rubric" | "settings";
+type SettingsSubTab = "models" | "asr" | "general";
 
 const activeTab = ref<TabId>("cockpit");
+const settingsSubTab = ref<SettingsSubTab>("models");
+const parsingCandIds = ref<string[]>([]);
+const failedCandIds = ref<string[]>([]);
 const hudMode = ref(false);
 const listening = ref(false);
 const audioLevel = ref(0);
@@ -435,21 +439,22 @@ async function runLiveAnalysis(silent = false) {
   }
 }
 
-async function runParseResumeAi() {
-  if (!config.value || !currentCand.value || !rubric.value || parsingResume.value) return;
-  parsingResume.value = true;
+async function parseCandidateInPosition(pos: Position, cand: Candidate, silent = false) {
+  if (!config.value) return;
+  if (parsingCandIds.value.includes(cand.id)) return;
+  parsingCandIds.value = [...parsingCandIds.value, cand.id];
+  failedCandIds.value = failedCandIds.value.filter((id) => id !== cand.id);
   try {
-    const meta = await parseResumeAi(config.value, currentCand.value, rubric.value);
-    const c = currentCand.value;
-    if (meta.name) c.name = meta.name;
-    if (meta.age) c.age = meta.age;
-    if (meta.tier) c.tier = meta.tier;
-    if (meta.role_tag) c.role_tag = meta.role_tag;
-    if (meta.summary) c.summary = meta.summary;
-    if (meta.focus_points.length) c.focus_points = meta.focus_points;
-    if (meta.resume_text) c.resume_text = meta.resume_text;
+    const meta = await parseResumeAi(config.value, cand, pos.rubric);
+    if (meta.name) cand.name = meta.name;
+    if (meta.age) cand.age = meta.age;
+    if (meta.tier) cand.tier = meta.tier;
+    if (meta.role_tag) cand.role_tag = meta.role_tag;
+    if (meta.summary) cand.summary = meta.summary;
+    if (meta.focus_points.length) cand.focus_points = meta.focus_points;
+    if (meta.resume_text) cand.resume_text = meta.resume_text;
     if (meta.starter_questions.length) {
-      c.next_questions = meta.starter_questions.map((q) => ({
+      cand.next_questions = meta.starter_questions.map((q) => ({
         category: "简历开场抽检",
         question: q,
         why: "结合 Rubric 与简历生成的开场追问",
@@ -457,9 +462,20 @@ async function runParseResumeAi() {
       }));
     }
     await persistAllPositions();
-    showToast(`AI 简历解析完成：${c.name}（${c.tier}）`);
+    if (!silent) showToast(`AI 简历解析完成：${cand.name}（${cand.tier}）`);
   } catch (e) {
-    showToast(`简历解析失败：${String(e)}`);
+    failedCandIds.value = [...failedCandIds.value, cand.id];
+    if (!silent) showToast(`简历解析失败（${cand.name}）：${String(e)}`);
+  } finally {
+    parsingCandIds.value = parsingCandIds.value.filter((id) => id !== cand.id);
+  }
+}
+
+async function runParseResumeAi() {
+  if (!currentPos.value || !currentCand.value || parsingResume.value) return;
+  parsingResume.value = true;
+  try {
+    await parseCandidateInPosition(currentPos.value, currentCand.value, false);
   } finally {
     parsingResume.value = false;
   }
@@ -703,12 +719,19 @@ async function handleImportPdf(targetPos?: Position) {
         pos.candidates.unshift(added);
       }
       selectCandidateNode(pos, addedList[0]);
-      if (addedList.length === 1) {
-        showToast(`已上传至「${pos.title}」：${addedList[0].name}，正在尝试 AI 解析手卡…`);
-        await runParseResumeAi();
-      } else {
-        showToast(`已批量导入 ${addedList.length} 份简历到「${pos.title}」`);
-      }
+      showToast(`已导入 ${addedList.length} 份简历，正在后台逐份 AI 解析…`);
+      // 后台顺序解析每一份上传的简历，左侧树实时显示「解析中…」状态
+      void (async () => {
+        for (const item of addedList) {
+          const liveCand = pos.candidates.find((c) => c.id === item.id);
+          if (liveCand) {
+            await parseCandidateInPosition(pos, liveCand, addedList.length > 1);
+          }
+        }
+        if (addedList.length > 1) {
+          showToast(`已完成 ${addedList.length} 份简历的批量 AI 解析`);
+        }
+      })();
     }
   } catch (e) {
     showToast(`导入失败：${String(e)}`);
@@ -888,7 +911,7 @@ onBeforeUnmount(() => {
     <aside class="sidebar">
       <div class="brand-row">
         <span class="brand-title">Interview Copilot</span>
-        <span class="brand-ver">v0.4.1</span>
+        <span class="brand-ver">v0.4.2</span>
       </div>
 
       <div class="tree-head">
@@ -928,7 +951,9 @@ onBeforeUnmount(() => {
             >
               <span class="truncate">{{ c.resume_pdf ? "📄 " : "" }}{{ c.name }}</span>
               <span class="tree-child-right">
-                <span class="tier-pill num">{{ c.tier }}</span>
+                <span v-if="parsingCandIds.includes(c.id)" class="tier-pill parsing">解析中…</span>
+                <span v-else-if="failedCandIds.includes(c.id)" class="tier-pill err">解析失败</span>
+                <span v-else class="tier-pill num" :class="{ pending: c.tier === '待解析' || c.tier === '待评估' }">{{ c.tier }}</span>
                 <span class="tree-child-ops">
                   <button class="tree-icon" title="查看简历" @click.stop="openResumeFor(pos, c)">看</button>
                   <button class="tree-icon" title="编辑信息/移动岗位" @click.stop="openEditFor(pos, c)">改</button>
@@ -946,10 +971,11 @@ onBeforeUnmount(() => {
         <span class="cli-count num">{{ candidates.length }}</span>
       </div>
       <div class="nav-item" :class="{ active: activeTab === 'rubric' }" @click="activeTab = 'rubric'">
-        <span>岗位标准 / JD</span>
+        <span>岗位列表 / JD</span>
+        <span class="cli-count num">{{ positions.length }}</span>
       </div>
       <div class="nav-item" :class="{ active: activeTab === 'settings' }" @click="activeTab = 'settings'">
-        <span>模型与本地 CLI</span>
+        <span>全局设置</span>
         <span class="cli-count num">{{ cliTools.filter((t) => t.available && t.category === "ai_cli").length }}</span>
       </div>
 
@@ -1203,134 +1229,190 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- 视图 3：岗位标准 Rubric -->
-      <section v-else-if="activeTab === 'rubric' && rubric" class="page-pad">
-        <div class="page-head-row">
-          <div>
-            <h2 class="page-h2">岗位标准（Rubric）· {{ currentPos?.title }}</h2>
-            <p class="muted-sm">支持直接粘贴 JD 或导入岗位文件（TXT/MD/PDF/JSON），AI 自动拆解并绑定到当前岗位节点。</p>
+      <!-- 视图 3：岗位列表与岗位标准 / JD 管理 -->
+      <section v-else-if="activeTab === 'rubric'" class="rubric-split">
+        <!-- 左侧：全部岗位列表 -->
+        <aside class="pos-mgr-list">
+          <div class="section-head" style="margin-bottom:10px;">
+            <b style="font-size:13.5px;">全部岗位 ({{ positions.length }})</b>
+            <button class="btn-primary-sm" style="padding:4px 10px;font-size:12px;" @click="newPosModalOpen = true">+ 新建岗位</button>
           </div>
-          <div style="display:flex;gap:8px;">
-            <button v-if="currentPos && positions.length > 1" class="btn-mini" @click="deletePositionNode(currentPos)">删除此岗位</button>
-            <button class="btn-primary-sm" @click="handleSaveRubric">保存岗位标准</button>
-          </div>
-        </div>
-
-        <!-- 导入 / 粘贴岗位需求快速生成 -->
-        <div class="form-card" style="margin-bottom: 16px;">
-          <div class="section-head" style="margin:0;">
-            <span style="font-size:13px;font-weight:600;">从岗位需求（JD）快速生成</span>
-            <div style="display:flex;gap:8px;">
-              <button class="btn-mini" @click="handlePickJdFile">导入 JD 文件 (.txt/.md/.pdf)</button>
-              <button class="btn-primary-sm" :disabled="parsingJd" @click="handleParseJd">
-                {{ parsingJd ? "AI 拆解中…" : "AI 自动拆解为岗位标准" }}
-              </button>
+          <div class="pos-cards">
+            <div
+              v-for="p in positions"
+              :key="p.id"
+              class="pos-mgr-card"
+              :class="{ active: currentPos?.id === p.id }"
+              @click="selectPosition(p, true)"
+            >
+              <div class="pos-mgr-top">
+                <b class="truncate">{{ p.title }}</b>
+                <button
+                  v-if="positions.length > 1"
+                  class="tree-icon danger"
+                  title="删除岗位"
+                  @click.stop="deletePositionNode(p)"
+                >×</button>
+              </div>
+              <div class="muted-xs num">
+                简历 {{ p.candidates.length }} 份 · 母题 {{ p.rubric.custom_questions.length }} 条 · {{ p.created_at }}
+              </div>
             </div>
           </div>
-          <textarea
-            v-model="jdPasteText"
-            rows="4"
-            placeholder="直接粘贴从 Boss 直聘 / 飞书 / 微信复制的完整岗位 JD 文本，或点击右上角导入本地岗位文件…"
-            class="jd-input"
-          ></textarea>
-        </div>
-        <div class="form-card">
-          <label class="field"><span>目标岗位</span><input v-model="rubric.role_title" /></label>
-          <label class="field"><span>培养定位</span><textarea v-model="rubric.core_goal" rows="2"></textarea></label>
-          <label class="field"><span>性格与偏好</span><textarea v-model="rubric.key_traits" rows="2"></textarea></label>
-          <label class="field"><span>务实标准</span><textarea v-model="rubric.pragmatic_bar" rows="2"></textarea></label>
-          <label class="field"><span>贯穿全场的通用母题（每行一条）</span><textarea v-model="rubricQuestionsText" rows="5"></textarea></label>
+        </aside>
+
+        <!-- 右侧：当前选中岗位的 JD 导入拆解与 Rubric 详情 -->
+        <div v-if="rubric && currentPos" class="rubric-detail">
+          <div class="page-head-row">
+            <div>
+              <h2 class="page-h2">{{ currentPos.title }}</h2>
+              <p class="muted-sm">支持粘贴 JD 或导入岗位文件（TXT/MD/PDF/JSON），AI 自动拆解并绑定到此岗位。</p>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button class="btn-mini" @click="handleImportPdf(currentPos)">+ 上传简历到此岗位</button>
+              <button class="btn-primary-sm" @click="handleSaveRubric">保存岗位标准</button>
+            </div>
+          </div>
+
+          <div class="form-card" style="margin-bottom: 16px;">
+            <div class="section-head" style="margin:0;">
+              <span style="font-size:13px;font-weight:600;">从岗位需求（JD）快速生成</span>
+              <div style="display:flex;gap:8px;">
+                <button class="btn-mini" @click="handlePickJdFile">导入 JD 文件 (.txt/.md/.pdf)</button>
+                <button class="btn-primary-sm" :disabled="parsingJd" @click="handleParseJd">
+                  {{ parsingJd ? "AI 拆解中…" : "AI 自动拆解为岗位标准" }}
+                </button>
+              </div>
+            </div>
+            <textarea
+              v-model="jdPasteText"
+              rows="4"
+              placeholder="直接粘贴从 Boss 直聘 / 飞书 / 微信复制的完整岗位 JD 文本，或点击右上角导入本地岗位文件…"
+              class="jd-input"
+            ></textarea>
+          </div>
+          <div class="form-card">
+            <label class="field"><span>目标岗位</span><input v-model="rubric.role_title" /></label>
+            <label class="field"><span>培养定位</span><textarea v-model="rubric.core_goal" rows="2"></textarea></label>
+            <label class="field"><span>性格与偏好</span><textarea v-model="rubric.key_traits" rows="2"></textarea></label>
+            <label class="field"><span>务实标准</span><textarea v-model="rubric.pragmatic_bar" rows="2"></textarea></label>
+            <label class="field"><span>贯穿全场的通用母题（每行一条）</span><textarea v-model="rubricQuestionsText" rows="5"></textarea></label>
+          </div>
         </div>
       </section>
 
-      <!-- 视图 4：模型配置与本地 CLI 检测 -->
+      <!-- 视图 4：全局设置（含 模型与本地 CLI / 语音转写与声纹 / 外观与通用） -->
       <section v-else-if="activeTab === 'settings' && config" class="page-pad">
         <div class="page-head-row">
           <div>
-            <h2 class="page-h2">模型配置与本地 CLI 检测</h2>
-            <p class="muted-sm">桌面端自动补全 Homebrew / ServBay / nvm / ~/.local/bin 路径，一键检测可用 CLI 并测试连通性。</p>
+            <h2 class="page-h2">全局设置</h2>
+            <p class="muted-sm">统一管理模型与本地 CLI、语音转写与声纹、外观主题及版本信息。</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn-mini" @click="handleResetConfig">恢复默认</button>
+            <button class="btn-primary-sm" @click="handleSaveConfig">保存全局设置</button>
+          </div>
+        </div>
+
+        <div class="sub-tabs">
+          <button :class="{ active: settingsSubTab === 'models' }" @click="settingsSubTab = 'models'">模型与本地 CLI</button>
+          <button :class="{ active: settingsSubTab === 'asr' }" @click="settingsSubTab = 'asr'">语音转写与声纹</button>
+          <button :class="{ active: settingsSubTab === 'general' }" @click="settingsSubTab = 'general'">外观与通用</button>
+        </div>
+
+        <!-- 子页 1：模型与本地 CLI -->
+        <div v-if="settingsSubTab === 'models'">
+          <div style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
             <button class="btn-mini" :disabled="detectingCli" @click="runCliDetect">
-              {{ detectingCli ? "检测中…" : "重新检测 CLI" }}
+              {{ detectingCli ? "检测中…" : "重新检测本地 CLI" }}
             </button>
             <button class="btn-mini" :disabled="testingEngine" @click="runTestEngine">
               {{ testingEngine ? "测试中…" : "测试引擎连通性" }}
             </button>
             <button class="btn-mini" @click="runCheckAgyAuth">检测 AGY 登录态</button>
-            <button class="btn-mini" @click="handleResetConfig">恢复默认</button>
-            <button class="btn-primary-sm" @click="handleSaveConfig">保存配置</button>
           </div>
-        </div>
 
-        <div v-if="testResult" class="test-banner">{{ testResult }}</div>
+          <div v-if="testResult" class="test-banner">{{ testResult }}</div>
 
-        <!-- 本地 CLI 检测结果网格 -->
-        <div class="cli-grid">
-          <div v-for="tool in cliTools" :key="tool.id" class="cli-card" :class="{ ok: tool.available }">
-            <div class="cli-top">
-              <span class="cli-name">
-                <i class="status-dot" :class="{ on: tool.available }"></i>
-                {{ tool.name }}
-              </span>
-              <button
-                v-if="tool.available && tool.category === 'ai_cli'"
-                class="btn-mini"
-                @click="pickCliAsBackend(tool)"
-              >
-                {{ config.analyzer_backend === tool.id ? "当前主引擎" : "设为引擎" }}
-              </button>
+          <div class="cli-grid">
+            <div v-for="tool in cliTools" :key="tool.id" class="cli-card" :class="{ ok: tool.available }">
+              <div class="cli-top">
+                <span class="cli-name">
+                  <i class="status-dot" :class="{ on: tool.available }"></i>
+                  {{ tool.name }}
+                </span>
+                <button
+                  v-if="tool.available && tool.category === 'ai_cli'"
+                  class="btn-mini"
+                  @click="pickCliAsBackend(tool)"
+                >
+                  {{ config.analyzer_backend === tool.id ? "当前主引擎" : "设为引擎" }}
+                </button>
+              </div>
+              <div class="cli-meta" v-if="tool.available">{{ tool.version }} · {{ tool.path }}</div>
+              <div class="cli-meta" v-else>{{ tool.note }}</div>
             </div>
-            <div class="cli-meta" v-if="tool.available">{{ tool.version }} · {{ tool.path }}</div>
-            <div class="cli-meta" v-else>{{ tool.note }}</div>
+          </div>
+
+          <div class="form-card" style="margin-top: 16px;">
+            <div class="grid-2">
+              <label class="field">
+                <span>主分析引擎</span>
+                <select v-model="config.analyzer_backend">
+                  <option value="agy">Antigravity CLI (agy · 双通道与原声推荐)</option>
+                  <option value="claude">Claude Code CLI</option>
+                  <option value="codex">OpenAI Codex CLI</option>
+                  <option value="gemini">Gemini CLI</option>
+                  <option value="ollama">Ollama 本地模型</option>
+                  <option value="openai_compatible">OpenAI 兼容接口（vLLM / DeepSeek 等）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>自定义 CLI 可执行路径（可选）</span>
+                <input v-model="config.custom_cli_path" placeholder="留空自动从系统 PATH 解析" />
+              </label>
+              <label class="field">
+                <span>Track A · 实时文字分析模型</span>
+                <input v-model="config.text_model" />
+              </label>
+              <label class="field">
+                <span>Track B · 原声对照复核模型（agy）</span>
+                <input v-model="config.audio_model" />
+              </label>
+              <label class="field">
+                <span>简历 PDF / 扫描件解析模型</span>
+                <input v-model="config.parse_model" />
+              </label>
+              <label class="field">
+                <span>OpenAI 兼容模型名（兜底）</span>
+                <input v-model="config.openai_model" />
+              </label>
+              <label class="field">
+                <span>OpenAI 兼容 Base URL（主 CLI 失败自动兜底）</span>
+                <input v-model="config.openai_base_url" />
+              </label>
+              <label class="field">
+                <span>OpenAI 兼容 API Key</span>
+                <input v-model="config.openai_api_key" type="password" placeholder="sk-..." />
+              </label>
+            </div>
           </div>
         </div>
 
-        <!-- 模型与引擎表单 -->
-        <div class="form-card" style="margin-top: 18px;">
+        <!-- 子页 2：语音转写与声纹 -->
+        <div v-else-if="settingsSubTab === 'asr'" class="form-card">
           <div class="grid-2">
-            <label class="field">
-              <span>主分析引擎</span>
-              <select v-model="config.analyzer_backend">
-                <option value="agy">Antigravity CLI (agy · 双通道与原声推荐)</option>
-                <option value="claude">Claude Code CLI</option>
-                <option value="codex">OpenAI Codex CLI</option>
-                <option value="gemini">Gemini CLI</option>
-                <option value="ollama">Ollama 本地模型</option>
-                <option value="openai_compatible">OpenAI 兼容接口（vLLM / DeepSeek 等）</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>自定义 CLI 可执行路径（可选）</span>
-              <input v-model="config.custom_cli_path" placeholder="留空自动从系统 PATH 解析" />
-            </label>
-            <label class="field">
-              <span>Track A · 实时文字分析模型</span>
-              <input v-model="config.text_model" />
-            </label>
-            <label class="field">
-              <span>Track B · 原声精听模型（agy）</span>
-              <input v-model="config.audio_model" />
-            </label>
-            <label class="field">
-              <span>简历 PDF / 扫描件解析模型</span>
-              <input v-model="config.parse_model" />
-            </label>
             <label class="field">
               <span>阿里云百炼 DashScope API Key（实时 ASR 必填）</span>
               <input v-model="config.dashscope_api_key" type="password" placeholder="sk-..." />
             </label>
             <label class="field">
-              <span>OpenAI 兼容 Base URL（兜底）</span>
-              <input v-model="config.openai_base_url" />
+              <span>实时转写模型</span>
+              <input v-model="config.dashscope_asr_model" />
             </label>
             <label class="field">
-              <span>OpenAI 兼容 API Key</span>
-              <input v-model="config.openai_api_key" type="password" placeholder="sk-..." />
-            </label>
-            <label class="field">
-              <span>OpenAI 兼容模型名</span>
-              <input v-model="config.openai_model" />
+              <span>单麦声纹匹配阈值（{{ config.vp_threshold.toFixed(2) }}，越高越严格）</span>
+              <input v-model.number="config.vp_threshold" type="range" min="0.25" max="0.95" step="0.01" />
             </label>
             <label class="field">
               <span>文字自动分析 / 原声切片间隔（秒）</span>
@@ -1339,17 +1421,40 @@ onBeforeUnmount(() => {
                 <input v-model.number="config.audio_chunk_sec" type="number" min="30" max="300" />
               </div>
             </label>
-            <label class="field">
-              <span>单麦声纹匹配阈值（{{ config.vp_threshold.toFixed(2) }}，越高越严格）</span>
-              <input v-model.number="config.vp_threshold" type="range" min="0.25" max="0.95" step="0.01" />
-            </label>
-            <label class="field">
+            <label class="field" style="grid-column: 1 / -1;">
               <span>Track B 自动原声对照复核（需 agy + ffmpeg）</span>
               <label style="display:inline-flex;align-items:center;gap:8px;margin-top:6px;cursor:pointer;">
                 <input v-model="config.audio_analysis_enabled" type="checkbox" />
-                <span>每满切片时长自动对照 ASR 精听原声，停止时补完尾片</span>
+                <span>每满切片时长自动把 MP3 与同窗 ASR 文本送给大模型对照复核，停止时补完尾片</span>
               </label>
             </label>
+          </div>
+        </div>
+
+        <!-- 子页 3：外观与通用 -->
+        <div v-else class="form-card">
+          <div class="grid-2">
+            <label class="field">
+              <span>界面主题</span>
+              <select v-model="config.theme" @change="applyTheme(config.theme)">
+                <option value="dark">深邃炭黑（深色默认）</option>
+                <option value="light">柔和冷灰（浅色）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>界面语言</span>
+              <select v-model="config.locale">
+                <option value="zh-CN">简体中文</option>
+                <option value="zh-TW">繁體中文</option>
+                <option value="en">English</option>
+                <option value="ja">日本語</option>
+              </select>
+            </label>
+          </div>
+          <div style="padding-top:12px;border-top:1px solid var(--border);font-size:12.5px;color:var(--text-2);display:flex;flex-direction:column;gap:4px;">
+            <div><b>产品版本：</b>Interview Copilot Desktop v0.4.2</div>
+            <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
+            <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
         </div>
       </section>
@@ -1723,6 +1828,33 @@ th { color: var(--text-3); font-size: 12px; }
 .tree-child-ops { display: none; gap: 2px; }
 .tree-child:hover .tree-child-ops, .tree-child.active .tree-child-ops { display: inline-flex; }
 .tree-child:hover .tier-pill { display: none; }
+.tier-pill.parsing { background: var(--warn-soft); color: var(--warn); animation: pulse-txt 1.2s ease-in-out infinite; }
+.tier-pill.pending { background: var(--surface-2); color: var(--text-3); }
+.tier-pill.err { background: var(--danger-soft); color: var(--danger); }
+@keyframes pulse-txt { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+.rubric-split { flex: 1; display: grid; grid-template-columns: 270px minmax(0, 1fr); min-height: 0; }
+.pos-mgr-list {
+  background: var(--bg); border-right: 1px solid var(--border); padding: 18px 14px;
+  display: flex; flex-direction: column; overflow-y: auto;
+}
+.pos-cards { display: flex; flex-direction: column; gap: 8px; }
+.pos-mgr-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  padding: 10px 12px; cursor: pointer; display: flex; flex-direction: column; gap: 5px;
+}
+.pos-mgr-card:hover { border-color: var(--border-strong); }
+.pos-mgr-card.active { border-color: var(--brand); box-shadow: var(--shadow-card); }
+.pos-mgr-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
+.rubric-detail { padding: 22px 28px; overflow-y: auto; }
+.sub-tabs {
+  display: inline-flex; background: var(--bg); border: 1px solid var(--border);
+  border-radius: 9px; padding: 3px; gap: 4px; margin-bottom: 18px;
+}
+.sub-tabs button {
+  border: none; background: transparent; color: var(--text-2); font-size: 13px; font-weight: 500;
+  padding: 6px 14px; border-radius: 7px; cursor: pointer;
+}
+.sub-tabs button.active { background: var(--surface); color: var(--text-1); font-weight: 600; box-shadow: var(--shadow-card); }
 .resume-editor {
   flex: 1; min-height: 360px; border: none; outline: none; resize: none;
   padding: 16px 20px; background: var(--surface); color: var(--text-1);

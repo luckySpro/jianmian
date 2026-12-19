@@ -297,11 +297,11 @@ pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
         age: String::new(),
         slot: Local::now().format("%m-%d %H:%M").to_string(),
         mode_hint: "online".to_string(),
-        tier: "B+".to_string(),
+        tier: "待解析".to_string(),
         role_tag: if extracted.is_empty() {
             "扫描件 · 待视觉解析".to_string()
         } else {
-            "已导入 · 待面评".to_string()
+            "已导入 · 待解析".to_string()
         },
         summary: if extracted.is_empty() {
             "已导入 PDF（未检测到文本层，可在配置 AGY CLI 后一键视觉识别）。".to_string()
@@ -391,7 +391,7 @@ pub fn create_candidate(
         } else {
             "online".to_string()
         },
-        tier: "B+".to_string(),
+        tier: "待评估".to_string(),
         role_tag: "待面试评估".to_string(),
         summary: "手动新建候选人，尚未上传简历 PDF。".to_string(),
         verdict: "待面试".to_string(),
@@ -569,7 +569,7 @@ pub fn create_candidate_in_position(
         } else {
             "online".to_string()
         },
-        tier: "B+".to_string(),
+        tier: "待评估".to_string(),
         role_tag: "待面试评估".to_string(),
         summary: "手动新建候选人，尚未上传简历 PDF。".to_string(),
         verdict: "待面试".to_string(),
@@ -634,11 +634,11 @@ pub fn import_resume_pdf_to_position(
         age: String::new(),
         slot: Local::now().format("%m-%d %H:%M").to_string(),
         mode_hint: "online".to_string(),
-        tier: "B+".to_string(),
+        tier: "待解析".to_string(),
         role_tag: if extracted.is_empty() {
             "扫描件 · 待视觉解析".to_string()
         } else {
-            "已导入 · 待面评".to_string()
+            "已导入 · 待解析".to_string()
         },
         summary: if extracted.is_empty() {
             "已导入 PDF（未检测到文本层，可在配置 AGY CLI 后一键视觉识别）。".to_string()
