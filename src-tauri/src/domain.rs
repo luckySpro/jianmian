@@ -733,3 +733,73 @@ pub fn import_resumes_batch(
     }
     Ok(added)
 }
+
+/// 为指定候选人上传外部面试录音（支持 mp3/m4a/wav/aac/ogg/flac/mp4 等），自动用 ffmpeg 转码 24kbps MP3 归档
+pub fn import_audio_for_candidate(
+    position_id: &str,
+    candidate_id: &str,
+    file_path: &str,
+) -> Result<String, String> {
+    let src = Path::new(file_path);
+    if !src.is_file() {
+        return Err("所选录音文件不存在".to_string());
+    }
+    let audio_dir = app_data_dir()?.join("sessions").join("audio");
+    std::fs::create_dir_all(&audio_dir).map_err(|e| format!("创建录音归档目录失败: {e}"))?;
+
+    let stamp = Local::now().format("%Y%m%d_%H%M%S");
+    let safe_cid: String = candidate_id
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+
+    let dest_path = if let Some(ffmpeg) = find_binary("ffmpeg") {
+        let mp3_out = audio_dir.join(format!("{safe_cid}_upload_{stamp}.mp3"));
+        let ok = Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                file_path,
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-b:a",
+                "24k",
+                &mp3_out.display().to_string(),
+            ])
+            .output()
+            .map(|o| o.status.success() && mp3_out.is_file())
+            .unwrap_or(false);
+        if ok {
+            mp3_out
+        } else {
+            let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("mp3");
+            let fallback = audio_dir.join(format!("{safe_cid}_upload_{stamp}.{ext}"));
+            std::fs::copy(src, &fallback).map_err(|e| format!("复制录音文件失败: {e}"))?;
+            fallback
+        }
+    } else {
+        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("mp3");
+        let fallback = audio_dir.join(format!("{safe_cid}_upload_{stamp}.{ext}"));
+        std::fs::copy(src, &fallback).map_err(|e| format!("复制录音文件失败: {e}"))?;
+        fallback
+    };
+
+    let dest_str = dest_path.display().to_string();
+    let mut list = load_positions()?;
+    let pos = list
+        .iter_mut()
+        .find(|p| p.id == position_id)
+        .ok_or_else(|| "未找到目标岗位".to_string())?;
+    let cand = pos
+        .candidates
+        .iter_mut()
+        .find(|c| c.id == candidate_id)
+        .ok_or_else(|| "未找到目标候选人".to_string())?;
+    cand.last_audio_path = dest_str.clone();
+    save_positions(&list)?;
+    Ok(dest_str)
+}

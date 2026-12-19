@@ -82,6 +82,15 @@ fn cmd_import_resumes_batch(
 }
 
 #[tauri::command]
+fn cmd_import_audio_for_candidate(
+    position_id: String,
+    candidate_id: String,
+    file_path: String,
+) -> Result<String, String> {
+    domain::import_audio_for_candidate(&position_id, &candidate_id, &file_path)
+}
+
+#[tauri::command]
 fn cmd_replace_candidate_pdf(
     position_id: String,
     candidate_id: String,
@@ -341,6 +350,7 @@ pub fn run() {
             cmd_create_candidate_in_position,
             cmd_import_resume_pdf_to_position,
             cmd_import_resumes_batch,
+            cmd_import_audio_for_candidate,
             cmd_replace_candidate_pdf,
             cmd_open_file_in_os,
             cmd_export_candidate_file,

@@ -13,11 +13,14 @@ import {
   exportCandidateWithFormat,
   exportPositionWithFormat,
   generateFinalReport,
+  importAudioFromPath,
+  importResumesFromPaths,
   loadConfig,
   loadPositions,
   openFileInOs,
   parseJdToRubric,
   parseResumeAi,
+  pickAndImportAudioForCandidate,
   pickAndImportResumesToPosition,
   pickAndReplaceCandidatePdf,
   pickJdFile,
@@ -26,6 +29,7 @@ import {
   savePositions,
   setHudMode,
   subscribeAsrEvents,
+  subscribeNativeFileDrop,
   testEngine,
   vpClear,
   vpEnroll,
@@ -76,6 +80,9 @@ const editCandModalOpen = ref(false);
 const editCandTargetPosId = ref("");
 const audioDeviceModalOpen = ref(false);
 const audioDevices = ref<AudioDeviceItem[]>([]);
+const uploadingAudio = ref(false);
+const dragHoverPosId = ref<string>("");
+const dragOverWindow = ref(false);
 const newCandModalOpen = ref(false);
 const newPosModalOpen = ref(false);
 const newPosTitle = ref("");
@@ -736,6 +743,95 @@ async function persistScoreEdit() {
   await persistAllPositions();
 }
 
+async function importPdfPathsIntoPosition(pos: Position, filePaths: string[]) {
+  const addedList = await importResumesFromPaths(pos.id, filePaths);
+  if (!addedList.length) return;
+  pos.expanded = true;
+  for (const added of addedList) {
+    pos.candidates.unshift(added);
+  }
+  selectCandidateNode(pos, addedList[0]);
+  showToast(`已导入 ${addedList.length} 份简历到「${pos.title}」，正在后台逐份 AI 解析…`);
+  void (async () => {
+    for (const item of addedList) {
+      const liveCand = pos.candidates.find((c) => c.id === item.id);
+      if (liveCand) {
+        await parseCandidateInPosition(pos, liveCand, addedList.length > 1);
+      }
+    }
+    if (addedList.length > 1) {
+      showToast(`已完成 ${addedList.length} 份简历的批量 AI 解析`);
+    }
+  })();
+}
+
+async function handleUploadAudio() {
+  if (!currentPos.value || !currentCand.value || uploadingAudio.value) return;
+  uploadingAudio.value = true;
+  try {
+    const saved = await pickAndImportAudioForCandidate(currentPos.value.id, currentCand.value.id);
+    if (saved) {
+      currentCand.value.last_audio_path = saved;
+      await persistAllPositions();
+      showToast(`录音已上传归档，可点击右侧「重听对照复核」进行原声精听`);
+    }
+  } catch (e) {
+    showToast(`上传录音失败：${String(e)}`);
+  } finally {
+    uploadingAudio.value = false;
+  }
+}
+
+function findDropPositionIdAt(x: number, y: number): string {
+  const el = document.elementFromPoint(x, y) as HTMLElement | null;
+  const node = el?.closest("[data-drop-pos-id]") as HTMLElement | null;
+  return node?.dataset.dropPosId ?? "";
+}
+
+async function handleNativeDrop(paths: string[], x: number, y: number) {
+  dragOverWindow.value = false;
+  const hitPosId = findDropPositionIdAt(x, y);
+  dragHoverPosId.value = "";
+  if (!paths.length) return;
+
+  const pdfs = paths.filter((p) => p.toLowerCase().endsWith(".pdf"));
+  const audios = paths.filter((p) =>
+    /\.(mp3|m4a|wav|aac|ogg|flac|mp4|webm)$/i.test(p)
+  );
+
+  if (pdfs.length) {
+    const targetPos =
+      positions.value.find((p) => p.id === hitPosId) ?? currentPos.value;
+    if (targetPos) {
+      try {
+        await importPdfPathsIntoPosition(targetPos, pdfs);
+      } catch (e) {
+        showToast(`拖入 PDF 导入失败：${String(e)}`);
+      }
+    }
+  }
+
+  if (audios.length && currentPos.value && currentCand.value) {
+    uploadingAudio.value = true;
+    try {
+      const saved = await importAudioFromPath(
+        currentPos.value.id,
+        currentCand.value.id,
+        audios[0]
+      );
+      currentCand.value.last_audio_path = saved;
+      await persistAllPositions();
+      showToast(`已拖入录音并关联至「${currentCand.value.name}」，可点击「重听对照复核」`);
+    } catch (e) {
+      showToast(`拖入录音失败：${String(e)}`);
+    } finally {
+      uploadingAudio.value = false;
+    }
+  } else if (!pdfs.length && !audios.length) {
+    showToast("请拖入 PDF 简历或音频文件（mp3 / m4a / wav）");
+  }
+}
+
 async function handleImportPdf(targetPos?: Position) {
   const pos = targetPos ?? currentPos.value;
   if (!pos) return;
@@ -885,6 +981,21 @@ onMounted(async () => {
       showToast(msg);
     },
   });
+
+  const unDrop = await subscribeNativeFileDrop({
+    onHover: (x, y) => {
+      dragOverWindow.value = true;
+      dragHoverPosId.value = findDropPositionIdAt(x, y);
+    },
+    onDrop: (paths, x, y) => {
+      void handleNativeDrop(paths, x, y);
+    },
+    onLeave: () => {
+      dragOverWindow.value = false;
+      dragHoverPosId.value = "";
+    },
+  });
+  if (unDrop) unlisteners.push(unDrop);
 });
 
 onBeforeUnmount(() => {
@@ -944,7 +1055,7 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.5.0</span>
+        <span class="brand-ver">v0.6.0</span>
       </div>
 
       <div class="tree-head">
@@ -957,7 +1068,13 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="tree-list">
-        <div v-for="pos in positions" :key="pos.id" class="tree-node">
+        <div
+          v-for="pos in positions"
+          :key="pos.id"
+          class="tree-node"
+          :class="{ 'drop-target': dragHoverPosId === pos.id }"
+          :data-drop-pos-id="pos.id"
+        >
           <div
             class="tree-pos-row"
             :class="{ active: currentPos?.id === pos.id }"
@@ -977,7 +1094,7 @@ onBeforeUnmount(() => {
 
           <div v-if="pos.expanded" class="tree-children">
             <div v-if="!filteredForPos(pos).length" class="tree-empty">
-              暂无简历，点上方「+」批量上传
+              可将 PDF 简历直接拖入此岗位
             </div>
             <div
               v-for="c in filteredForPos(pos)"
@@ -1109,6 +1226,9 @@ onBeforeUnmount(() => {
               </div>
               <div style="display:flex;gap:6px;flex-shrink:0;">
                 <button class="btn-mini" @click="resumeModalOpen = true">查看简历</button>
+                <button class="btn-mini" :disabled="uploadingAudio" @click="handleUploadAudio">
+                  {{ uploadingAudio ? "上传中…" : "上传录音" }}
+                </button>
                 <button class="btn-mini" @click="currentPos && openEditFor(currentPos, currentCand)">编辑</button>
                 <button class="btn-mini" :disabled="parsingResume" @click="runParseResumeAi">
                   {{ parsingResume ? "解析中…" : "AI 解析简历" }}
@@ -1208,14 +1328,22 @@ onBeforeUnmount(() => {
             <div class="signal-wrap">
               <div class="section-head" style="margin-bottom:8px;">
                 <span class="section-cap" style="margin:0;">原声与简历雷达</span>
-                <button
-                  v-if="currentCand.last_audio_path"
-                  class="btn-mini"
-                  :disabled="analyzingAudio"
-                  @click="runAudioCalibration"
-                >
-                  {{ analyzingAudio ? "复核中…" : "重听对照复核" }}
-                </button>
+                <div style="display:flex;gap:5px;">
+                  <button class="btn-mini" :disabled="uploadingAudio" @click="handleUploadAudio">
+                    {{ uploadingAudio ? "上传中…" : currentCand.last_audio_path ? "换录音" : "上传录音" }}
+                  </button>
+                  <button
+                    v-if="currentCand.last_audio_path"
+                    class="btn-mini"
+                    :disabled="analyzingAudio"
+                    @click="runAudioCalibration"
+                  >
+                    {{ analyzingAudio ? "复核中…" : "重听对照复核" }}
+                  </button>
+                </div>
+              </div>
+              <div v-if="currentCand.last_audio_path" class="audio-attached">
+                已关联录音 · 可点击「重听对照复核」
               </div>
               <div v-if="!currentCand.signals.length" class="muted-xs">暂无核验或原声校准条目</div>
               <div v-for="(s, idx) in currentCand.signals" :key="idx" class="ins-card">
@@ -1239,7 +1367,7 @@ onBeforeUnmount(() => {
       <!-- 视图 1 空态：当前岗位尚未上传简历 -->
       <section v-else-if="activeTab === 'cockpit' && !currentCand && currentPos" class="page-pad">
         <h2 class="page-h2">{{ currentPos.title }}</h2>
-        <p class="muted-sm" style="margin-bottom:18px;">该岗位下还没有上传简历或候选人，点击下方按钮立即开始。</p>
+        <p class="muted-sm" style="margin-bottom:18px;">该岗位下还没有上传简历，你可以直接将 PDF 简历文件拖入窗口，或点击下方按钮。</p>
         <div style="display:flex;gap:10px;">
           <button class="btn-primary-sm" @click="handleImportPdf(currentPos)">+ 上传 PDF 简历到此岗位</button>
           <button class="btn-mini" @click="newCandModalOpen = true">+ 新建空白候选人</button>
@@ -1296,7 +1424,8 @@ onBeforeUnmount(() => {
               v-for="p in positions"
               :key="p.id"
               class="pos-mgr-card"
-              :class="{ active: currentPos?.id === p.id }"
+              :class="{ active: currentPos?.id === p.id, 'drop-target': dragHoverPosId === p.id }"
+              :data-drop-pos-id="p.id"
               @click="selectPosition(p, true)"
             >
               <div class="pos-mgr-top">
@@ -1532,7 +1661,7 @@ onBeforeUnmount(() => {
             </label>
           </div>
           <div style="padding-top:12px;border-top:1px solid var(--border);font-size:12.5px;color:var(--text-2);display:flex;flex-direction:column;gap:4px;">
-            <div><b>产品版本：</b>Interview Copilot Desktop v0.5.0</div>
+            <div><b>产品版本：</b>Interview Copilot Desktop v0.6.0</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
@@ -1698,6 +1827,16 @@ onBeforeUnmount(() => {
       </div>
       <pre class="report-pre">{{ currentCand.final_report }}</pre>
     </div>
+  </div>
+
+  <!-- 拖放文件全局提示浮条 -->
+  <div v-if="dragOverWindow" class="drop-banner">
+    <template v-if="dragHoverPosId">
+      松开鼠标将 PDF 简历导入岗位：<b>{{ positions.find((p) => p.id === dragHoverPosId)?.title }}</b>
+    </template>
+    <template v-else>
+      松开鼠标：PDF 将导入当前岗位（<b>{{ currentPos?.title }}</b>），音频文件将关联当前候选人（<b>{{ currentCand?.name ?? "未选" }}</b>）
+    </template>
   </div>
 
   <div v-if="toast" class="toast">{{ toast }}</div>
@@ -2008,6 +2147,18 @@ th { color: var(--text-3); font-size: 12px; }
 }
 .btn-icon-text:hover:not(:disabled) { border-color: var(--border-strong); }
 .btn-icon-text:disabled { opacity: 0.55; cursor: not-allowed; }
+.tree-node.drop-target, .pos-mgr-card.drop-target {
+  outline: 2px dashed var(--brand); outline-offset: 2px; border-radius: 10px; background: var(--brand-soft);
+}
+.audio-attached {
+  font-size: 11.5px; color: var(--live); background: var(--live-soft);
+  padding: 5px 9px; border-radius: 7px; margin-bottom: 8px;
+}
+.drop-banner {
+  position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
+  background: var(--brand); color: #ffffff; padding: 8px 18px; border-radius: 999px;
+  font-size: 12.5px; box-shadow: var(--shadow-card); z-index: 80; pointer-events: none;
+}
 .resume-editor {
   flex: 1; min-height: 360px; border: none; outline: none; resize: none;
   padding: 16px 20px; background: var(--surface); color: var(--text-1);

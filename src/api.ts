@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AnalysisResult,
@@ -130,6 +131,74 @@ export async function pickAndImportResumesToPosition(
   return invoke<Candidate[]>("cmd_import_resumes_batch", {
     positionId,
     filePaths,
+  });
+}
+
+export async function importResumesFromPaths(
+  positionId: string,
+  filePaths: string[]
+): Promise<Candidate[]> {
+  if (!isTauri() || !filePaths.length) return [];
+  return invoke<Candidate[]>("cmd_import_resumes_batch", {
+    positionId,
+    filePaths,
+  });
+}
+
+export async function pickAndImportAudioForCandidate(
+  positionId: string,
+  candidateId: string
+): Promise<string | null> {
+  if (!isTauri()) throw new Error("请在桌面端窗口中选择本地录音文件");
+  const selected = await open({
+    multiple: false,
+    filters: [
+      {
+        name: "音频 / 录音文件",
+        extensions: ["mp3", "m4a", "wav", "aac", "ogg", "flac", "mp4", "webm"],
+      },
+    ],
+  });
+  if (typeof selected === "string" && selected) {
+    return invoke<string>("cmd_import_audio_for_candidate", {
+      positionId,
+      candidateId,
+      filePath: selected,
+    });
+  }
+  return null;
+}
+
+export async function importAudioFromPath(
+  positionId: string,
+  candidateId: string,
+  filePath: string
+): Promise<string> {
+  if (!isTauri()) throw new Error("请在桌面端窗口中上传录音");
+  return invoke<string>("cmd_import_audio_for_candidate", {
+    positionId,
+    candidateId,
+    filePath,
+  });
+}
+
+export async function subscribeNativeFileDrop(handlers: {
+  onHover: (x: number, y: number) => void;
+  onDrop: (paths: string[], x: number, y: number) => void;
+  onLeave: () => void;
+}): Promise<UnlistenFn | null> {
+  if (!isTauri()) return null;
+  const webview = getCurrentWebview();
+  return webview.onDragDropEvent((event) => {
+    const dpr = window.devicePixelRatio || 1;
+    const p = event.payload;
+    if (p.type === "enter" || p.type === "over") {
+      handlers.onHover(p.position.x / dpr, p.position.y / dpr);
+    } else if (p.type === "drop") {
+      handlers.onDrop(p.paths, p.position.x / dpr, p.position.y / dpr);
+    } else {
+      handlers.onLeave();
+    }
   });
 }
 
