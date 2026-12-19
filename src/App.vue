@@ -31,9 +31,10 @@ import {
   vpEnroll,
   vpList,
 } from "./api";
-import { PcmRecorder, recordVoiceprintSample } from "./audio";
+import { listAudioInputDevices, PcmRecorder, recordVoiceprintSample } from "./audio";
 import type {
   AppConfig,
+  AudioDeviceItem,
   Candidate,
   CliToolStatus,
   ExportFormat,
@@ -73,6 +74,8 @@ const reportModalOpen = ref(false);
 const resumeModalOpen = ref(false);
 const editCandModalOpen = ref(false);
 const editCandTargetPosId = ref("");
+const audioDeviceModalOpen = ref(false);
+const audioDevices = ref<AudioDeviceItem[]>([]);
 const newCandModalOpen = ref(false);
 const newPosModalOpen = ref(false);
 const newPosTitle = ref("");
@@ -301,13 +304,28 @@ async function toggleListening() {
   }
 }
 
+async function refreshAudioDevices(askPermission = false) {
+  try {
+    audioDevices.value = await listAudioInputDevices(askPermission);
+    if (askPermission) {
+      showToast(`已发现 ${audioDevices.value.length} 个音频输入设备`);
+    }
+  } catch (e) {
+    showToast(`获取音频设备失败：${String(e)}`);
+  }
+}
+
 async function enrollVoiceprint() {
   if (enrollingRemain.value > 0 || listening.value) return;
   try {
     showToast("请对准麦克风自然朗读一句话（共 5 秒）…");
-    const b64 = await recordVoiceprintSample(5, (rem) => {
-      enrollingRemain.value = rem;
-    });
+    const b64 = await recordVoiceprintSample(
+      5,
+      (rem) => {
+        enrollingRemain.value = rem;
+      },
+      config.value?.mic_device_id || undefined
+    );
     enrollingRemain.value = 0;
     const saved = await vpEnroll("面试官", b64);
     voiceprints.value.push(saved);
@@ -327,17 +345,26 @@ async function clearVoiceprints() {
 async function startListening() {
   if (!config.value || !currentCand.value) return;
   try {
+    const micId = config.value.mic_device_id || undefined;
+    const secId = config.value.secondary_device_id || "display";
     if (audioMode.value === "dual") {
-      await displayRecorder.startDisplayAudio((b64) => {
-        asrPushAudio("candidate", b64).catch(() => {});
-      });
+      if (secId === "display") {
+        await displayRecorder.startDisplayAudio((b64) => {
+          asrPushAudio("candidate", b64).catch(() => {});
+        });
+      } else {
+        await displayRecorder.startDeviceRaw(secId, (b64) => {
+          asrPushAudio("candidate", b64).catch(() => {});
+        });
+      }
       await micRecorder.startMic(
         (b64) => {
           asrPushAudio("interviewer", b64).catch(() => {});
         },
         (lvl) => {
           audioLevel.value = lvl;
-        }
+        },
+        micId
       );
     } else {
       await micRecorder.startMic(
@@ -346,7 +373,8 @@ async function startListening() {
         },
         (lvl) => {
           audioLevel.value = lvl;
-        }
+        },
+        micId
       );
     }
     await asrStart(config.value, currentCand.value.id, currentCand.value.name, audioMode.value);
@@ -802,11 +830,12 @@ async function copyReport() {
 }
 
 onMounted(async () => {
-  const [cfg, posList, clis, vps] = await Promise.all([
+  const [cfg, posList, clis, vps, devs] = await Promise.all([
     loadConfig(),
     loadPositions(),
     detectLocalClis(),
     vpList(),
+    listAudioInputDevices(false),
   ]);
   config.value = cfg;
   applyTheme(cfg.theme);
@@ -816,6 +845,7 @@ onMounted(async () => {
   }
   cliTools.value = clis;
   voiceprints.value = vps;
+  audioDevices.value = devs;
 
   unlisteners = await subscribeAsrEvents({
     onPartial: (p) => {
@@ -910,15 +940,21 @@ onBeforeUnmount(() => {
     <!-- 左侧极简边栏 -->
     <aside class="sidebar">
       <div class="brand-row">
-        <span class="brand-title">Interview Copilot</span>
-        <span class="brand-ver">v0.4.2</span>
+        <span class="brand-left">
+          <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+          <span class="brand-title">Interview Copilot</span>
+        </span>
+        <span class="brand-ver">v0.5.0</span>
       </div>
 
       <div class="tree-head">
         <span class="nav-group-label" style="padding:0;">岗位树 ({{ positions.length }})</span>
         <button class="btn-tiny" @click="newPosModalOpen = true">+ 新建岗位</button>
       </div>
-      <input v-model="searchQuery" class="side-search" placeholder="搜索候选人姓名或标签…" />
+      <div class="search-wrap">
+        <svg class="ic-muted" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input v-model="searchQuery" class="side-search-in" placeholder="搜索候选人姓名或标签…" />
+      </div>
 
       <div class="tree-list">
         <div v-for="pos in positions" :key="pos.id" class="tree-node">
@@ -930,6 +966,7 @@ onBeforeUnmount(() => {
             <button class="tree-toggle" @click.stop="togglePositionExpand(pos)">
               {{ pos.expanded ? "▾" : "▸" }}
             </button>
+            <svg class="ic-tree" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="7" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/></svg>
             <span class="truncate tree-pos-title" :title="pos.title">{{ pos.title }}</span>
             <span class="tree-pos-actions">
               <button class="tree-icon" title="批量上传 PDF 简历到此岗位" @click.stop="handleImportPdf(pos)">+</button>
@@ -949,7 +986,10 @@ onBeforeUnmount(() => {
               :class="{ active: activeTab === 'cockpit' && currentPos?.id === pos.id && currentCand?.id === c.id }"
               @click="selectCandidateNode(pos, c)"
             >
-              <span class="truncate">{{ c.resume_pdf ? "📄 " : "" }}{{ c.name }}</span>
+              <span class="tree-child-name">
+                <svg class="ic-file" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+                <span class="truncate">{{ c.name }}</span>
+              </span>
               <span class="tree-child-right">
                 <span v-if="parsingCandIds.includes(c.id)" class="tier-pill parsing">解析中…</span>
                 <span v-else-if="failedCandIds.includes(c.id)" class="tier-pill err">解析失败</span>
@@ -965,43 +1005,53 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="nav-group-label" style="margin-top: 10px;">工作区</div>
+      <div class="nav-group-label" style="margin-top: 8px;">工作区</div>
       <div class="nav-item" :class="{ active: activeTab === 'leaderboard' }" @click="activeTab = 'leaderboard'">
-        <span>当前岗位总榜</span>
+        <span class="nav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+          <span>当前岗位总榜</span>
+        </span>
         <span class="cli-count num">{{ candidates.length }}</span>
       </div>
       <div class="nav-item" :class="{ active: activeTab === 'rubric' }" @click="activeTab = 'rubric'">
-        <span>岗位列表 / JD</span>
+        <span class="nav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M9 12h6"/><path d="M9 16h6"/></svg>
+          <span>岗位列表 / JD</span>
+        </span>
         <span class="cli-count num">{{ positions.length }}</span>
       </div>
       <div class="nav-item" :class="{ active: activeTab === 'settings' }" @click="activeTab = 'settings'">
-        <span>全局设置</span>
+        <span class="nav-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          <span>全局设置</span>
+        </span>
         <span class="cli-count num">{{ cliTools.filter((t) => t.available && t.category === "ai_cli").length }}</span>
       </div>
 
-      <div class="sidebar-foot">
-        <div class="vp-box">
-          <div class="vp-head">
-            <span>面试官声纹</span>
-            <span class="vp-tag" :class="{ on: voiceprints.length > 0 }">
-              {{ voiceprints.length ? `已录 ${voiceprints.length} 个` : "未录（盲聚类）" }}
-            </span>
-          </div>
-          <div class="foot-row">
-            <button class="btn-mini" :disabled="enrollingRemain > 0 || listening" @click="enrollVoiceprint">
-              {{ enrollingRemain > 0 ? `录音中 ${enrollingRemain}s` : "录声纹(5s)" }}
-            </button>
-            <button v-if="voiceprints.length" class="btn-mini" :disabled="listening" @click="clearVoiceprints">清空</button>
-            <button v-else class="btn-mini" @click="activeTab = 'settings'">调阈值</button>
-          </div>
-        </div>
-        <div class="foot-row">
-          <button class="btn-dashed" @click="newCandModalOpen = true">+ 新建人选</button>
-          <button class="btn-dashed" @click="handleImportPdf()">+ 上传简历</button>
-        </div>
-        <div class="foot-row">
-          <button class="btn-mini" @click="toggleHud">伴随浮窗</button>
-          <button class="btn-mini" @click="toggleTheme">{{ config?.theme === "dark" ? "浅色" : "深色" }}</button>
+      <!-- 极简一行底栏（声纹状态胶囊 + 3 个精致图标按钮） -->
+      <div class="sidebar-dock">
+        <button
+          class="dock-vp"
+          :class="{ on: voiceprints.length > 0 }"
+          :disabled="enrollingRemain > 0 || listening"
+          :title="voiceprints.length ? `已录 ${voiceprints.length} 个面试官声纹，点击追加录制 5s` : '点击录制 5 秒面试官声纹'"
+          @click="enrollVoiceprint"
+        >
+          <i class="status-dot" :class="{ on: voiceprints.length > 0 }"></i>
+          <span>{{ enrollingRemain > 0 ? `录音 ${enrollingRemain}s` : voiceprints.length ? `声纹(${voiceprints.length})` : "录声纹" }}</span>
+        </button>
+
+        <div class="dock-icons">
+          <button class="dock-btn" title="新建空白候选人" @click="newCandModalOpen = true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg>
+          </button>
+          <button class="dock-btn" title="切换伴随浮窗模式（置顶不遮挡会议）" @click="toggleHud">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><rect width="7" height="10" x="12" y="7" rx="1"/></svg>
+          </button>
+          <button class="dock-btn" :title="config?.theme === 'dark' ? '切换浅色模式' : '切换深色模式'" @click="toggleTheme">
+            <svg v-if="config?.theme === 'dark'" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            <svg v-else width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
         </div>
       </div>
     </aside>
@@ -1020,6 +1070,10 @@ onBeforeUnmount(() => {
               <button :class="{ active: audioMode === 'single' }" :disabled="listening" @click="audioMode = 'single'">单麦声纹</button>
               <button :class="{ active: audioMode === 'dual' }" :disabled="listening" @click="audioMode = 'dual'">线上双轨</button>
             </div>
+            <button class="btn-icon-text" title="选择拾音麦克风与耳机/虚拟声卡路由" :disabled="listening" @click="refreshAudioDevices(true); audioDeviceModalOpen = true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></svg>
+              <span>设备</span>
+            </button>
             <div v-if="listening" class="meter" title="实时麦克风音量">
               <i :style="{ width: `${audioLevel}%` }"></i>
             </div>
@@ -1401,7 +1455,33 @@ onBeforeUnmount(() => {
 
         <!-- 子页 2：语音转写与声纹 -->
         <div v-else-if="settingsSubTab === 'asr'" class="form-card">
+          <div class="section-head" style="margin:0;">
+            <span style="font-size:13px;font-weight:600;">拾音设备路由（适配 Mac + iPhone / 蓝牙耳机场景）</span>
+            <div style="display:flex;gap:8px;">
+              <button class="btn-mini" @click="refreshAudioDevices(true)">刷新设备列表</button>
+              <button v-if="voiceprints.length" class="btn-mini" @click="clearVoiceprints">清空已录声纹 ({{ voiceprints.length }})</button>
+            </div>
+          </div>
           <div class="grid-2">
+            <label class="field">
+              <span>主麦克风（单麦模式 / 双轨面试官通道）</span>
+              <select v-model="config.mic_device_id">
+                <option value="">默认系统输入设备</option>
+                <option v-for="d in audioDevices" :key="d.deviceId" :value="d.deviceId">{{ d.label }}</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>对手/候选人通道（双轨模式，支持耳机虚拟声卡 / iPhone 麦）</span>
+              <select v-model="config.secondary_device_id">
+                <option value="display">自动：共享会议窗口 / 标签页音频</option>
+                <option v-for="d in audioDevices" :key="d.deviceId" :value="d.deviceId">设备：{{ d.label }}</option>
+              </select>
+            </label>
+          </div>
+          <p class="muted-xs" style="margin-top:-6px;">
+            提示：戴耳机沟通时，可将系统输出设为含 BlackHole / Loopback 的多输出设备，此处对手通道选 BlackHole、主麦选耳机麦或 iPhone 连续互通麦，即可零串音双向拾音。
+          </p>
+          <div class="grid-2" style="padding-top:10px;border-top:1px solid var(--border);">
             <label class="field">
               <span>阿里云百炼 DashScope API Key（实时 ASR 必填）</span>
               <input v-model="config.dashscope_api_key" type="password" placeholder="sk-..." />
@@ -1452,7 +1532,7 @@ onBeforeUnmount(() => {
             </label>
           </div>
           <div style="padding-top:12px;border-top:1px solid var(--border);font-size:12.5px;color:var(--text-2);display:flex;flex-direction:column;gap:4px;">
-            <div><b>产品版本：</b>Interview Copilot Desktop v0.4.2</div>
+            <div><b>产品版本：</b>Interview Copilot Desktop v0.5.0</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
@@ -1543,6 +1623,41 @@ onBeforeUnmount(() => {
           </select>
         </label>
         <button class="btn-primary-sm" style="margin-top:4px;padding:9px;" @click="handleCreateCandidate">创建并进入面试</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 音频设备快选弹窗（适配耳机 + Mac + iPhone） -->
+  <div v-if="audioDeviceModalOpen && config" class="modal-mask" @click.self="audioDeviceModalOpen = false">
+    <div class="modal-box" style="max-width:480px;">
+      <div class="modal-head">
+        <b>拾音设备与双轨路由</b>
+        <div style="display:flex;gap:6px;">
+          <button class="btn-mini" @click="refreshAudioDevices(true)">刷新设备</button>
+          <button class="btn-mini" @click="audioDeviceModalOpen = false">关闭</button>
+        </div>
+      </div>
+      <div style="padding:18px;display:flex;flex-direction:column;gap:14px;">
+        <label class="field">
+          <span>主麦克风（单麦模式 / 双轨面试官通道）</span>
+          <select v-model="config.mic_device_id">
+            <option value="">默认系统输入设备</option>
+            <option v-for="d in audioDevices" :key="d.deviceId" :value="d.deviceId">{{ d.label }}</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>对手/候选人通道（线上双轨模式）</span>
+          <select v-model="config.secondary_device_id">
+            <option value="display">自动：共享会议窗口 / 标签页音频</option>
+            <option v-for="d in audioDevices" :key="d.deviceId" :value="d.deviceId">设备：{{ d.label }}</option>
+          </select>
+        </label>
+        <p class="muted-xs" style="line-height:1.6;">
+          <b>耳机 / Mac + iPhone 推荐用法：</b><br/>
+          • 戴耳机开视频会：系统输出用含 BlackHole 的多输出设备，对手通道选 BlackHole、主麦选耳机麦。<br/>
+          • Mac + iPhone 组合：主麦选 Mac/耳机麦（面试官），对手通道选 iPhone 连续互通麦放桌上对准候选人，实现物理双轨零串音。
+        </p>
+        <button class="btn-primary-sm" style="padding:9px;" @click="handleSaveConfig(); audioDeviceModalOpen = false">保存设备路由</button>
       </div>
     </div>
   </div>
@@ -1855,6 +1970,44 @@ th { color: var(--text-3); font-size: 12px; }
   padding: 6px 14px; border-radius: 7px; cursor: pointer;
 }
 .sub-tabs button.active { background: var(--surface); color: var(--text-1); font-weight: 600; box-shadow: var(--shadow-card); }
+.brand-left { display: inline-flex; align-items: center; gap: 7px; }
+.brand-logo { color: var(--brand); flex-shrink: 0; }
+.search-wrap {
+  display: flex; align-items: center; gap: 6px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 7px; padding: 5px 8px; margin-bottom: 6px;
+}
+.ic-muted { color: var(--text-3); flex-shrink: 0; }
+.side-search-in {
+  flex: 1; border: none; background: transparent; color: var(--text-1); font-size: 12px; outline: none; min-width: 0;
+}
+.ic-tree { color: var(--brand); flex-shrink: 0; opacity: 0.9; }
+.ic-file { color: var(--text-3); flex-shrink: 0; }
+.tree-child-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.nav-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.sidebar-dock {
+  margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+}
+.dock-vp {
+  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px;
+  border-radius: 999px; border: 1px solid var(--border); background: var(--surface);
+  color: var(--text-2); font-size: 11.5px; font-weight: 500; cursor: pointer;
+}
+.dock-vp:hover:not(:disabled) { border-color: var(--border-strong); color: var(--text-1); }
+.dock-vp.on { border-color: var(--live); color: var(--live); }
+.dock-icons { display: inline-flex; align-items: center; gap: 4px; }
+.dock-btn {
+  width: 30px; height: 30px; border-radius: 8px; border: 1px solid transparent;
+  background: transparent; color: var(--text-2); display: grid; place-items: center; cursor: pointer;
+}
+.dock-btn:hover { background: var(--surface); border-color: var(--border); color: var(--text-1); }
+.btn-icon-text {
+  display: inline-flex; align-items: center; gap: 5px; padding: 5px 9px; border-radius: 7px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text-1);
+  font-size: 12px; font-weight: 500; cursor: pointer;
+}
+.btn-icon-text:hover:not(:disabled) { border-color: var(--border-strong); }
+.btn-icon-text:disabled { opacity: 0.55; cursor: not-allowed; }
 .resume-editor {
   flex: 1; min-height: 360px; border: none; outline: none; resize: none;
   padding: 16px 20px; background: var(--surface); color: var(--text-1);

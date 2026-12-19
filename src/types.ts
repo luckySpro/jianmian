@@ -25,6 +25,13 @@ export interface AppConfig {
   audio_analysis_enabled: boolean;
   theme: "dark" | "light";
   locale: string;
+  mic_device_id: string;
+  secondary_device_id: string;
+}
+
+export interface AudioDeviceItem {
+  deviceId: string;
+  label: string;
 }
 
 export interface Rubric {

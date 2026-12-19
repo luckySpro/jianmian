@@ -52,6 +52,8 @@ export async function loadConfig(): Promise<AppConfig> {
     audio_analysis_enabled: true,
     theme: "dark",
     locale: "zh-CN",
+    mic_device_id: "",
+    secondary_device_id: "display",
   };
 }
 

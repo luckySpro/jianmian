@@ -26,6 +26,16 @@ pub struct AppConfig {
     /// 界面偏好
     pub theme: String, // "dark" | "light"
     pub locale: String, // "zh-CN" | "zh-TW" | "en" | "ja"
+    /// 音频输入设备路由（空字符串表示默认系统设备）
+    #[serde(default)]
+    pub mic_device_id: String,
+    /// 双轨候选人通道设备（"display" 表示共享标签页/窗口音频，其余为具体 audioinput deviceId 如 BlackHole / iPhone 麦）
+    #[serde(default = "default_secondary_device")]
+    pub secondary_device_id: String,
+}
+
+fn default_secondary_device() -> String {
+    "display".to_string()
 }
 
 impl Default for AppConfig {
@@ -47,6 +57,8 @@ impl Default for AppConfig {
             audio_analysis_enabled: true,
             theme: "dark".to_string(),
             locale: "zh-CN".to_string(),
+            mic_device_id: String::new(),
+            secondary_device_id: "display".to_string(),
         }
     }
 }
