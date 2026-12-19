@@ -32,6 +32,29 @@ pub struct AppConfig {
     /// 双轨候选人通道设备（"display" 表示共享标签页/窗口音频，其余为具体 audioinput deviceId 如 BlackHole / iPhone 麦）
     #[serde(default = "default_secondary_device")]
     pub secondary_device_id: String,
+    /// 出题策略配置（全部可在「全局设置 → 出题策略与提示词」可视化管理）
+    #[serde(default = "default_true")]
+    pub q_avoid_repeat: bool,
+    #[serde(default = "default_true")]
+    pub q_dual_track_mode: bool,
+    #[serde(default = "default_true")]
+    pub q_include_watch_for: bool,
+    #[serde(default = "default_true")]
+    pub q_auto_fill_blindspots: bool,
+    #[serde(default = "default_true")]
+    pub q_lock_active_on_refresh: bool,
+    #[serde(default = "default_interview_minutes")]
+    pub q_target_duration_min: u32,
+    #[serde(default)]
+    pub q_custom_rules: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_interview_minutes() -> u32 {
+    30
 }
 
 fn default_secondary_device() -> String {
@@ -59,6 +82,13 @@ impl Default for AppConfig {
             locale: "zh-CN".to_string(),
             mic_device_id: String::new(),
             secondary_device_id: "display".to_string(),
+            q_avoid_repeat: true,
+            q_dual_track_mode: true,
+            q_include_watch_for: true,
+            q_auto_fill_blindspots: true,
+            q_lock_active_on_refresh: true,
+            q_target_duration_min: 30,
+            q_custom_rules: String::new(),
         }
     }
 }
@@ -81,6 +111,7 @@ pub fn save_config(mut cfg: AppConfig) -> Result<AppConfig, String> {
     }
     cfg.auto_analyze_interval_sec = cfg.auto_analyze_interval_sec.clamp(8, 120);
     cfg.audio_chunk_sec = cfg.audio_chunk_sec.clamp(30, 300);
+    cfg.q_target_duration_min = cfg.q_target_duration_min.clamp(10, 180);
     let path = config_path()?;
     atomic_write_json(&path, &cfg)?;
     Ok(cfg)

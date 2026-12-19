@@ -331,11 +331,12 @@ fn read_dim(v: &Value, key: &str, fallback: &DimensionScore) -> DimensionScore {
     DimensionScore { score, note }
 }
 
-/// 实时分析逐字稿，返回下一句追问、五维评分、核验雷达与定性
+/// 实时分析逐字稿，返回下一句追问、五维评分、核验雷达与定性（受全局设置中 5 项出题策略驱动）
 pub async fn analyze_live(
     cfg: &AppConfig,
     cand: &Candidate,
     rubric: &Rubric,
+    elapsed_sec: u32,
 ) -> Result<AnalysisResult, String> {
     let start = Instant::now();
     let transcript = if cand.utterances.is_empty() {
@@ -369,14 +370,122 @@ pub async fn analyze_live(
         format!("\n\n【Track B 原声校准与核验提示（请重点采信并回灌）】\n{joined}")
     };
 
+    // 1. 面试节奏阶段感知
+    let target_sec = (cfg.q_target_duration_min.max(10) * 60) as f32;
+    let progress = (elapsed_sec as f32) / target_sec;
+    let stage_hint = if elapsed_sec == 0 {
+        "【面试节奏】尚未计时，可按开场核验或当前对话深度自然推进。".to_string()
+    } else if progress < 0.25 {
+        format!(
+            "【面试节奏】已进行 {}分{}秒 / 预计{}分钟（前段：破冰与简历核心项目真实性核验）。",
+            elapsed_sec / 60,
+            elapsed_sec % 60,
+            cfg.q_target_duration_min
+        )
+    } else if progress < 0.75 {
+        format!(
+            "【面试节奏】已进行 {}分{}秒 / 预计{}分钟（中段：针对具体项目与 AI 实战排坑做多轮递进深挖）。",
+            elapsed_sec / 60,
+            elapsed_sec % 60,
+            cfg.q_target_duration_min
+        )
+    } else {
+        format!(
+            "【面试节奏】已进行 {}分{}秒 / 预计{}分钟（后段收口：优先补齐未覆盖母题、驻场/抗压态度与预期确认）。",
+            elapsed_sec / 60,
+            elapsed_sec % 60,
+            cfg.q_target_duration_min
+        )
+    };
+
+    // 2. 已问历史防重复
+    let asked_block = if cfg.q_avoid_repeat && !cand.asked_questions.is_empty() {
+        let joined = cand
+            .asked_questions
+            .iter()
+            .rev()
+            .take(15)
+            .map(|q| format!("- {q}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\n\n【已问过的问题（严禁重复或换壳重问）】\n{joined}")
+    } else {
+        String::new()
+    };
+
+    // 3. 母题覆盖率 & 五维盲区自动补盲
+    let blindspot_block = if cfg.q_auto_fill_blindspots {
+        let uncovered_qs: Vec<&String> = rubric
+            .custom_questions
+            .iter()
+            .filter(|q| !cand.covered_rubric_questions.contains(q))
+            .collect();
+        let mut blind_dims = Vec::new();
+        for (name, dim) in [
+            ("专业底子", &cand.scores.tech_base),
+            ("AI 提效", &cand.scores.ai_leverage),
+            ("可塑性", &cand.scores.coachable),
+            ("抗压吃苦", &cand.scores.grit),
+            ("FDE 潜质", &cand.scores.fde_pm),
+        ] {
+            if dim.note.contains("待考察") || dim.note.contains("暂未考察") || (dim.score - 6.0).abs() < 0.05 {
+                blind_dims.push(name);
+            }
+        }
+        let mut s = String::new();
+        if !uncovered_qs.is_empty() {
+            let list = uncovered_qs
+                .iter()
+                .map(|q| format!("- {q}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            s.push_str(&format!("\n\n【尚未覆盖的必问母题（请找时机切入）】\n{list}"));
+        }
+        if !blind_dims.is_empty() {
+            s.push_str(&format!(
+                "\n\n【当前评分盲区维度（优先出题补齐区分度）】{}",
+                blind_dims.join("、")
+            ));
+        }
+        s
+    } else {
+        String::new()
+    };
+
+    // 4. 双轨出题要求 & 判别要点 & 自定义纪律
+    let mut strategy_rules = Vec::new();
+    if cfg.q_dual_track_mode {
+        strategy_rules.push("next_questions 必须固定输出 2 条互补追问：第 1 条 kind=\"deep_dive\"（顺着候选人刚才回答再往下刨一层技术/实战细节），第 2 条 kind=\"blindspot\"（切入未覆盖母题、简历疑点或空白评分维度）。");
+    }
+    if cfg.q_include_watch_for {
+        strategy_rules.push("每条追问必须填写 watch_for 字段，格式为「绿旗：真懂的回答特征｜红旗：背八股或硬编的露馅信号」（<=40字）。");
+    }
+    let custom_extra = cfg.q_custom_rules.trim();
+    let strategy_block = if strategy_rules.is_empty() && custom_extra.is_empty() {
+        String::new()
+    } else {
+        let mut txt = String::from("\n\n【本次出题策略指令】\n");
+        for r in strategy_rules {
+            txt.push_str("- ");
+            txt.push_str(r);
+            txt.push('\n');
+        }
+        if !custom_extra.is_empty() {
+            txt.push_str("- 自定义补充纪律：");
+            txt.push_str(custom_extra);
+            txt.push('\n');
+        }
+        txt
+    };
+
     let sys = build_system_prompt(cand, rubric);
     let user = format!(
-        "以下是实时面试逐字稿：\n{transcript}{audio_notes}\n\n\
+        "{stage_hint}{asked_block}{blindspot_block}{strategy_block}\n\n以下是实时面试逐字稿：\n{transcript}{audio_notes}\n\n\
         请严格输出如下 JSON：\n\
         {{\n\
           \"progress_summary\": \"一句话总结当前聊到哪、整体印象\",\n\
           \"resume_checks\": [{{\"tag\": \"亮点|存疑|矛盾\", \"point\": \"简洁结论(<=20字)\", \"evidence\": \"依据(<=40字)\"}}],\n\
-          \"next_questions\": [{{\"category\": \"专业抽检|AI真伪|态度试探|FDE潜质|诚实度\", \"question\": \"直接可问出口的短句\", \"why\": \"想测什么(<=20字)\"}}],\n\
+          \"next_questions\": [{{\"kind\": \"deep_dive|blindspot\", \"category\": \"专业抽检|AI真伪|态度试探|FDE潜质|诚实度\", \"question\": \"直接可问出口的短句\", \"why\": \"想测什么(<=20字)\", \"watch_for\": \"绿旗：...｜红旗：...\"}}],\n\
           \"scores\": {{\n\
             \"tech_base\": {{\"score\": 6, \"note\": \"短评\"}},\n\
             \"ai_leverage\": {{\"score\": 6, \"note\": \"短评\"}},\n\
@@ -414,6 +523,8 @@ pub async fn analyze_live(
                         category: item["category"].as_str().unwrap_or("追问").to_string(),
                         question: q,
                         why: item["why"].as_str().unwrap_or("").to_string(),
+                        watch_for: item["watch_for"].as_str().unwrap_or("").to_string(),
+                        kind: item["kind"].as_str().unwrap_or("").to_string(),
                         asked: false,
                     })
                 })

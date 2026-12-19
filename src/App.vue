@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import {
   analyzeAudioFile,
   analyzeLive,
@@ -48,7 +48,7 @@ import type {
 } from "./types";
 
 type TabId = "cockpit" | "leaderboard" | "rubric" | "settings";
-type SettingsSubTab = "models" | "asr" | "general";
+type SettingsSubTab = "models" | "strategy" | "asr" | "general";
 
 const activeTab = ref<TabId>("cockpit");
 const settingsSubTab = ref<SettingsSubTab>("models");
@@ -83,6 +83,9 @@ const audioDevices = ref<AudioDeviceItem[]>([]);
 const uploadingAudio = ref(false);
 const dragHoverPosId = ref<string>("");
 const dragOverWindow = ref(false);
+const showRubricChecklist = ref(false);
+const docPaneRef = ref<HTMLElement | null>(null);
+const searchInputRef = ref<HTMLInputElement | null>(null);
 const newCandModalOpen = ref(false);
 const newPosModalOpen = ref(false);
 const newPosTitle = ref("");
@@ -257,6 +260,119 @@ const activeQuestion = computed(() => {
   const qs = currentCand.value?.next_questions ?? [];
   return qs.find((q) => !q.asked) ?? qs[0] ?? null;
 });
+
+const backupQuestions = computed(() => {
+  const qs = currentCand.value?.next_questions ?? [];
+  const active = activeQuestion.value;
+  return qs.filter((q) => !q.asked && q !== active);
+});
+
+const rubricCoverage = computed(() => {
+  const total = rubric.value?.custom_questions.length ?? 0;
+  const coveredSet = new Set(currentCand.value?.covered_rubric_questions ?? []);
+  const done = (rubric.value?.custom_questions ?? []).filter((q) => coveredSet.has(q)).length;
+  return { done, total };
+});
+
+function scrollTranscriptToBottom() {
+  void nextTick(() => {
+    const el = docPaneRef.value;
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  });
+}
+
+function closeTopModal(): boolean {
+  if (reportModalOpen.value) {
+    reportModalOpen.value = false;
+    return true;
+  }
+  if (resumeModalOpen.value) {
+    resumeModalOpen.value = false;
+    return true;
+  }
+  if (editCandModalOpen.value) {
+    editCandModalOpen.value = false;
+    return true;
+  }
+  if (newCandModalOpen.value) {
+    newCandModalOpen.value = false;
+    return true;
+  }
+  if (newPosModalOpen.value) {
+    newPosModalOpen.value = false;
+    return true;
+  }
+  if (audioDeviceModalOpen.value) {
+    audioDeviceModalOpen.value = false;
+    return true;
+  }
+  return false;
+}
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape") {
+    if (closeTopModal()) {
+      e.preventDefault();
+    }
+    return;
+  }
+  const mod = e.metaKey || e.ctrlKey;
+  if (!mod) return;
+  if (e.key === "Enter" && activeTab.value === "cockpit" && !analyzing.value) {
+    e.preventDefault();
+    void runLiveAnalysis(false);
+  } else if (e.shiftKey && (e.key === "h" || e.key === "H")) {
+    e.preventDefault();
+    void toggleHud();
+  } else if (e.key === "k" || e.key === "K") {
+    e.preventDefault();
+    searchInputRef.value?.focus();
+  }
+}
+
+async function copyQuestionText(q: string) {
+  await navigator.clipboard?.writeText(q).catch(() => {});
+  showToast("追问话术已复制到剪贴板");
+}
+
+async function promoteBackupQuestion(idx: number) {
+  if (!currentCand.value) return;
+  const target = backupQuestions.value[idx];
+  if (!target) return;
+  const list = currentCand.value.next_questions;
+  const realIdx = list.indexOf(target);
+  if (realIdx > 0) {
+    list.splice(realIdx, 1);
+    list.unshift(target);
+    await persistAllPositions();
+  }
+}
+
+async function toggleRubricCovered(qText: string) {
+  if (!currentCand.value) return;
+  if (!currentCand.value.covered_rubric_questions) {
+    currentCand.value.covered_rubric_questions = [];
+  }
+  const arr = currentCand.value.covered_rubric_questions;
+  const idx = arr.indexOf(qText);
+  if (idx >= 0) arr.splice(idx, 1);
+  else arr.push(qText);
+  await persistAllPositions();
+}
+
+async function useRubricQuestionNow(qText: string) {
+  if (!currentCand.value) return;
+  currentCand.value.next_questions.unshift({
+    category: "岗位必问母题",
+    question: qText,
+    why: "来自当前岗位 Rubric 通用母题",
+    watch_for: "",
+    kind: "blindspot",
+    asked: false,
+  });
+  showRubricChecklist.value = false;
+  await persistAllPositions();
+}
 
 const elapsedLabel = computed(() => {
   const m = String(Math.floor(elapsedSec.value / 60)).padStart(2, "0");
@@ -452,16 +568,28 @@ async function runLiveAnalysis(silent = false) {
   if (!config.value || !currentCand.value || !rubric.value || analyzing.value) return;
   analyzing.value = true;
   try {
-    const res = await analyzeLive(config.value, currentCand.value, rubric.value);
+    const res = await analyzeLive(
+      config.value,
+      currentCand.value,
+      rubric.value,
+      elapsedSec.value
+    );
     const c = currentCand.value;
     c.progress_summary = res.progress_summary || c.progress_summary;
     c.verdict = res.verdict || c.verdict;
     c.scores = res.scores;
     if (res.next_questions.length) {
-      c.next_questions = res.next_questions;
+      // 防跳题：自动刷新且开启锁定时，保留当前未问完的主问题，新题进入备选队列
+      const curActive = c.next_questions.find((q) => !q.asked);
+      if (silent && config.value.q_lock_active_on_refresh && curActive) {
+        const deduped = res.next_questions.filter((q) => q.question !== curActive.question);
+        c.next_questions = [curActive, ...deduped].slice(0, 6);
+      } else {
+        c.next_questions = res.next_questions;
+      }
     }
     if (res.signals.length) {
-      c.signals = [...res.signals, ...c.signals].slice(0, 12);
+      c.signals = [...res.signals, ...c.signals].slice(0, 16);
     }
     lastAnalyzedUttCount = c.utterances.length;
     analysisMeta.value = `${res.engine} · ${res.latency_ms}ms`;
@@ -883,8 +1011,22 @@ async function deleteCurrentCandidate() {
 }
 
 async function markAsked() {
-  if (!activeQuestion.value) return;
+  if (!activeQuestion.value || !currentCand.value) return;
   activeQuestion.value.asked = true;
+  if (!currentCand.value.asked_questions) currentCand.value.asked_questions = [];
+  if (!currentCand.value.asked_questions.includes(activeQuestion.value.question)) {
+    currentCand.value.asked_questions.push(activeQuestion.value.question);
+  }
+  // 若该题本身来自岗位母题，自动标记母题已覆盖
+  if (
+    rubric.value?.custom_questions.includes(activeQuestion.value.question) &&
+    !(currentCand.value.covered_rubric_questions ?? []).includes(activeQuestion.value.question)
+  ) {
+    if (!currentCand.value.covered_rubric_questions) {
+      currentCand.value.covered_rubric_questions = [];
+    }
+    currentCand.value.covered_rubric_questions.push(activeQuestion.value.question);
+  }
   await persistAllPositions();
 }
 
@@ -917,6 +1059,7 @@ async function appendManualUtterance() {
   });
   newNoteText.value = "";
   await persistAllPositions();
+  scrollTranscriptToBottom();
 }
 
 async function copyReport() {
@@ -962,6 +1105,7 @@ onMounted(async () => {
         audio_note: note,
       });
       await persistAllPositions();
+      scrollTranscriptToBottom();
     },
     onStatus: (p) => {
       asrStatusMsg.value = p.message;
@@ -996,9 +1140,11 @@ onMounted(async () => {
     },
   });
   if (unDrop) unlisteners.push(unDrop);
+  window.addEventListener("keydown", onGlobalKeydown);
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onGlobalKeydown);
   if (listening.value) stopListening();
   unlisteners.forEach((fn) => fn());
 });
@@ -1018,9 +1164,14 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="activeQuestion" class="hud-card">
-      <div class="eyebrow">{{ activeQuestion.category }}</div>
+      <div class="eyebrow">
+        <span v-if="activeQuestion.kind === 'deep_dive'" class="q-kind-tag deep">深挖</span>
+        <span v-else-if="activeQuestion.kind === 'blindspot'" class="q-kind-tag blind">补盲</span>
+        {{ activeQuestion.category }}
+      </div>
       <div class="hud-q">「{{ activeQuestion.question }}」</div>
       <div class="muted-sm">测：{{ activeQuestion.why }}</div>
+      <div v-if="activeQuestion.watch_for" class="watch-for-line">{{ activeQuestion.watch_for }}</div>
       <div class="hud-actions">
         <button class="btn-primary-sm" @click="markAsked">已问 · 下一条</button>
         <button class="btn-mini" :disabled="analyzing" @click="runLiveAnalysis()">
@@ -1055,7 +1206,7 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.6.0</span>
+        <span class="brand-ver">v0.7.0</span>
       </div>
 
       <div class="tree-head">
@@ -1064,7 +1215,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="search-wrap">
         <svg class="ic-muted" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-        <input v-model="searchQuery" class="side-search-in" placeholder="搜索候选人姓名或标签…" />
+        <input ref="searchInputRef" v-model="searchQuery" class="side-search-in" placeholder="搜索候选人 (⌘K)…" />
       </div>
 
       <div class="tree-list">
@@ -1214,7 +1365,7 @@ onBeforeUnmount(() => {
         </header>
 
         <div class="cockpit-grid">
-          <section class="doc-pane">
+          <section ref="docPaneRef" class="doc-pane">
             <!-- 速查手卡 -->
             <div class="cheat-strip">
               <div style="flex:1;min-width:0;">
@@ -1237,20 +1388,63 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <!-- 焦点追问 -->
+            <!-- 焦点追问（防跳题 + 深挖/补盲徽章 + 判别要点 + 母题覆盖进度） -->
             <div v-if="activeQuestion" class="focus-card">
               <div class="focus-head">
-                <span class="eyebrow">建议下一句追问 · {{ activeQuestion.category }}</span>
-                <div style="display:flex;align-items:center;gap:12px;">
+                <span class="eyebrow" style="display:inline-flex;align-items:center;gap:6px;">
+                  <span v-if="activeQuestion.kind === 'deep_dive'" class="q-kind-tag deep">顺着深挖</span>
+                  <span v-else-if="activeQuestion.kind === 'blindspot'" class="q-kind-tag blind">补盲 / 转场</span>
+                  <span>{{ activeQuestion.category }}</span>
+                </span>
+                <div style="display:flex;align-items:center;gap:10px;">
                   <label class="auto-chk">
                     <input v-model="autoAnalyze" type="checkbox" />
                     自动 {{ config?.auto_analyze_interval_sec ?? 15 }}s
                   </label>
-                  <button class="link-btn" @click="markAsked">标记已问 →</button>
+                  <button class="link-btn" @click="copyQuestionText(activeQuestion.question)">复制</button>
+                  <button class="link-btn" @click="markAsked">已问 · 下一条 →</button>
                 </div>
               </div>
               <div class="focus-q">「{{ activeQuestion.question }}」</div>
-              <div class="muted-sm" style="margin-top: 8px;">测：{{ activeQuestion.why }}</div>
+              <div class="muted-sm" style="margin-top: 6px;">测：{{ activeQuestion.why }}</div>
+              <div v-if="activeQuestion.watch_for" class="watch-for-line">
+                {{ activeQuestion.watch_for }}
+              </div>
+
+              <!-- 备选追问（刷新不覆盖当前正在念的题） -->
+              <div v-if="backupQuestions.length" class="backup-strip">
+                <span class="muted-xs" style="flex-shrink:0;">备选 ({{ backupQuestions.length }})：</span>
+                <button
+                  v-for="(bq, bi) in backupQuestions.slice(0, 2)"
+                  :key="bi"
+                  class="backup-chip"
+                  :title="bq.question"
+                  @click="promoteBackupQuestion(bi)"
+                >
+                  {{ bq.kind === "deep_dive" ? "[深挖] " : bq.kind === "blindspot" ? "[补盲] " : "" }}{{ bq.question }}
+                </button>
+              </div>
+
+              <!-- 母题覆盖率微条 -->
+              <div v-if="rubricCoverage.total > 0" class="rubric-bar">
+                <button class="link-btn" style="color:var(--text-2);" @click="showRubricChecklist = !showRubricChecklist">
+                  岗位母题覆盖：{{ rubricCoverage.done }} / {{ rubricCoverage.total }} {{ showRubricChecklist ? "▴" : "▾" }}
+                </button>
+                <span class="muted-xs">已问记录 {{ currentCand.asked_questions?.length ?? 0 }} 条（防重复）</span>
+              </div>
+              <div v-if="showRubricChecklist && rubric" class="rubric-check-list">
+                <div v-for="(rq, rIdx) in rubric.custom_questions" :key="rIdx" class="rubric-check-row">
+                  <label style="display:inline-flex;align-items:flex-start;gap:6px;cursor:pointer;flex:1;">
+                    <input
+                      type="checkbox"
+                      :checked="(currentCand.covered_rubric_questions ?? []).includes(rq)"
+                      @change="toggleRubricCovered(rq)"
+                    />
+                    <span :class="{ 'line-through': (currentCand.covered_rubric_questions ?? []).includes(rq) }">{{ rq }}</span>
+                  </label>
+                  <button class="btn-tiny" @click="useRubricQuestionNow(rq)">立即问</button>
+                </div>
+              </div>
             </div>
 
             <!-- 实时对话实录 -->
@@ -1499,8 +1693,9 @@ onBeforeUnmount(() => {
 
         <div class="sub-tabs">
           <button :class="{ active: settingsSubTab === 'models' }" @click="settingsSubTab = 'models'">模型与本地 CLI</button>
+          <button :class="{ active: settingsSubTab === 'strategy' }" @click="settingsSubTab = 'strategy'">出题策略与提示词</button>
           <button :class="{ active: settingsSubTab === 'asr' }" @click="settingsSubTab = 'asr'">语音转写与声纹</button>
-          <button :class="{ active: settingsSubTab === 'general' }" @click="settingsSubTab = 'general'">外观与通用</button>
+          <button :class="{ active: settingsSubTab === 'general' }" @click="settingsSubTab = 'general'">外观与快捷键</button>
         </div>
 
         <!-- 子页 1：模型与本地 CLI -->
@@ -1582,7 +1777,71 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 子页 2：语音转写与声纹 -->
+        <!-- 子页 2：出题策略与提示词（可视化管理 5 大智能出题能力） -->
+        <div v-else-if="settingsSubTab === 'strategy'" class="form-card">
+          <div class="section-head" style="margin:0;">
+            <span style="font-size:13.5px;font-weight:600;">AI 实时出题策略引擎（全部实时生效，便于持续调优）</span>
+          </div>
+          <div class="strategy-list">
+            <label class="strategy-item">
+              <input v-model="config.q_avoid_repeat" type="checkbox" />
+              <div>
+                <b>1. 禁止重复已问问题</b>
+                <p class="muted-xs">自动记录已标「已问」的问题历史并注入下一次分析，杜绝模型换壳重问。</p>
+              </div>
+            </label>
+            <label class="strategy-item">
+              <input v-model="config.q_auto_fill_blindspots" type="checkbox" />
+              <div>
+                <b>2. 母题覆盖追踪 + 五维盲区自动补盲</b>
+                <p class="muted-xs">自动识别岗位 Rubric 尚未覆盖的必问母题，以及五维中仍处于「待考察/6分」的空白维度，优先补齐区分度。</p>
+              </div>
+            </label>
+            <label class="strategy-item">
+              <input v-model="config.q_dual_track_mode" type="checkbox" />
+              <div>
+                <b>3. 双轨互补出题（1 深挖 + 1 补盲/转场）</b>
+                <p class="muted-xs">固定生成 1 条顺着候选人刚才回答往下刨一层的「深挖题」+ 1 条切入未覆盖母题或简历疑点的「补盲题」。</p>
+              </div>
+            </label>
+            <label class="strategy-item">
+              <input v-model="config.q_include_watch_for" type="checkbox" />
+              <div>
+                <b>4. 附带「判别要点（绿旗 / 红旗）」</b>
+                <p class="muted-xs">每条追问下方附一行极简判别标准：答出什么算真懂（绿旗）、什么话术说明在背八股或硬编（红旗）。</p>
+              </div>
+            </label>
+            <label class="strategy-item">
+              <input v-model="config.q_lock_active_on_refresh" type="checkbox" />
+              <div>
+                <b>5. 自动刷新锁定当前主问题（防念到一半跳走）</b>
+                <p class="muted-xs">15 秒自动刷新回来时，若当前主问题尚未点「已问」，不粗暴替换，而是把新题放入备选条供随时切换。</p>
+              </div>
+            </label>
+          </div>
+          <div class="grid-2" style="padding-top:10px;border-top:1px solid var(--border);">
+            <label class="field">
+              <span>预计单场面试总时长（分钟，用于前/中/后三段节奏感知）</span>
+              <input v-model.number="config.q_target_duration_min" type="number" min="10" max="180" />
+            </label>
+            <div class="field">
+              <span>节奏阶段划分说明</span>
+              <div class="muted-xs" style="padding-top:6px;">
+                前 25%：破冰与简历核验 ｜ 25%~75%：项目与 AI 实战深挖 ｜ 后 25%：母题收口、驻场与态度确认
+              </div>
+            </div>
+          </div>
+          <label class="field">
+            <span>自定义追加出题纪律（可选，直接注入实时分析 Prompt）</span>
+            <textarea
+              v-model="config.q_custom_rules"
+              rows="3"
+              placeholder="例如：不要问纯算法刷题，重点追问线上故障排查与真实业务交付中的取舍…"
+            ></textarea>
+          </label>
+        </div>
+
+        <!-- 子页 3：语音转写与声纹 -->
         <div v-else-if="settingsSubTab === 'asr'" class="form-card">
           <div class="section-head" style="margin:0;">
             <span style="font-size:13px;font-weight:600;">拾音设备路由（适配 Mac + iPhone / 蓝牙耳机场景）</span>
@@ -1660,8 +1919,15 @@ onBeforeUnmount(() => {
               </select>
             </label>
           </div>
-          <div style="padding-top:12px;border-top:1px solid var(--border);font-size:12.5px;color:var(--text-2);display:flex;flex-direction:column;gap:4px;">
-            <div><b>产品版本：</b>Interview Copilot Desktop v0.6.0</div>
+          <div style="padding-top:12px;border-top:1px solid var(--border);font-size:12.5px;color:var(--text-2);display:flex;flex-direction:column;gap:6px;">
+            <div><b>效率快捷键速查：</b></div>
+            <div class="shortcut-grid muted-xs">
+              <span><kbd>Esc</kbd> 关闭当前弹窗</span>
+              <span><kbd>⌘ / Ctrl + Enter</kbd> 驾驶舱立即追问</span>
+              <span><kbd>⌘ / Ctrl + Shift + H</kbd> 切换伴随浮窗</span>
+              <span><kbd>⌘ / Ctrl + K</kbd> 搜索候选人</span>
+            </div>
+            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.7.0</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
@@ -2158,6 +2424,49 @@ th { color: var(--text-3); font-size: 12px; }
   position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
   background: var(--brand); color: #ffffff; padding: 8px 18px; border-radius: 999px;
   font-size: 12.5px; box-shadow: var(--shadow-card); z-index: 80; pointer-events: none;
+}
+.q-kind-tag {
+  font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 5px;
+}
+.q-kind-tag.deep { background: var(--brand-soft); color: var(--brand); }
+.q-kind-tag.blind { background: var(--warn-soft); color: var(--warn); }
+.watch-for-line {
+  margin-top: 8px; padding: 6px 10px; border-radius: 8px;
+  background: var(--surface); border: 1px solid var(--border);
+  font-size: 12px; color: var(--text-2); line-height: 1.5;
+}
+.backup-strip {
+  margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.backup-chip {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text-2);
+  font-size: 11.5px; padding: 3px 9px; border-radius: 99px; cursor: pointer;
+}
+.backup-chip:hover { border-color: var(--brand); color: var(--brand); }
+.rubric-bar {
+  margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border);
+  display: flex; align-items: center; justify-content: space-between;
+}
+.rubric-check-list {
+  margin-top: 8px; display: flex; flex-direction: column; gap: 6px;
+}
+.rubric-check-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 12px; color: var(--text-2);
+}
+.line-through { text-decoration: line-through; opacity: 0.6; }
+.strategy-list { display: flex; flex-direction: column; gap: 10px; }
+.strategy-item {
+  display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px; cursor: pointer;
+}
+.strategy-item b { font-size: 13px; color: var(--text-1); display: block; margin-bottom: 2px; }
+.shortcut-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+kbd {
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: 5px;
+  padding: 1px 6px; font-family: var(--mono); font-size: 11px; color: var(--text-1);
 }
 .resume-editor {
   flex: 1; min-height: 360px; border: none; outline: none; resize: none;

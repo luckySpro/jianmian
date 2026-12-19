@@ -27,6 +27,13 @@ export interface AppConfig {
   locale: string;
   mic_device_id: string;
   secondary_device_id: string;
+  q_avoid_repeat: boolean;
+  q_dual_track_mode: boolean;
+  q_include_watch_for: boolean;
+  q_auto_fill_blindspots: boolean;
+  q_lock_active_on_refresh: boolean;
+  q_target_duration_min: number;
+  q_custom_rules: string;
 }
 
 export interface AudioDeviceItem {
@@ -68,6 +75,8 @@ export interface SuggestedQuestion {
   category: string;
   question: string;
   why: string;
+  watch_for?: string;
+  kind?: "deep_dive" | "blindspot" | string;
   asked: boolean;
 }
 
@@ -97,6 +106,8 @@ export interface Candidate {
   progress_summary: string;
   final_report: string;
   last_audio_path: string;
+  asked_questions?: string[];
+  covered_rubric_questions?: string[];
 }
 
 export type ExportFormat = "md" | "docx" | "xlsx" | "pdf";

@@ -55,6 +55,13 @@ export async function loadConfig(): Promise<AppConfig> {
     locale: "zh-CN",
     mic_device_id: "",
     secondary_device_id: "display",
+    q_avoid_repeat: true,
+    q_dual_track_mode: true,
+    q_include_watch_for: true,
+    q_auto_fill_blindspots: true,
+    q_lock_active_on_refresh: true,
+    q_target_duration_min: 30,
+    q_custom_rules: "",
   };
 }
 
@@ -412,10 +419,11 @@ export async function testEngine(cfg: AppConfig): Promise<string> {
 export async function analyzeLive(
   cfg: AppConfig,
   candidate: Candidate,
-  rubric: Rubric
+  rubric: Rubric,
+  elapsedSec = 0
 ): Promise<AnalysisResult> {
   if (!isTauri()) throw new Error("请在桌面端窗口中运行 AI 分析");
-  return invoke<AnalysisResult>("cmd_analyze_live", { cfg, candidate, rubric });
+  return invoke<AnalysisResult>("cmd_analyze_live", { cfg, candidate, rubric, elapsedSec });
 }
 
 export async function parseResumeAi(

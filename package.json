@@ -1,7 +1,7 @@
 {
   "name": "interview-copilot-desktop",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Interview Copilot 跨平台实时面试副驾（M&J Group）",
   "author": "M&J Group <473276@qq.com>",
   "type": "module",

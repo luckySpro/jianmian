@@ -79,6 +79,10 @@ pub struct SuggestedQuestion {
     pub category: String,
     pub question: String,
     pub why: String,
+    #[serde(default)]
+    pub watch_for: String,
+    #[serde(default)]
+    pub kind: String, // "deep_dive" | "blindspot" | ""
     pub asked: bool,
 }
 
@@ -114,6 +118,10 @@ pub struct Candidate {
     pub final_report: String,
     #[serde(default)]
     pub last_audio_path: String,
+    #[serde(default)]
+    pub asked_questions: Vec<String>,
+    #[serde(default)]
+    pub covered_rubric_questions: Vec<String>,
 }
 
 fn rubric_path() -> Result<PathBuf, String> {
@@ -162,12 +170,16 @@ pub fn demo_candidates() -> Vec<Candidate> {
                     category: "FDE 潜质 · 客户沟通".to_string(),
                     question: "在银行现场封闭开发那次，客户临时改需求但工期不延，你当时怎么跟甲方和老板对齐的？".to_string(),
                     why: "验证真实沟通抗压能力与向上管理意识".to_string(),
+                    watch_for: "绿旗：能讲清权衡方案与对齐过程｜红旗：一味甩锅甲方或空喊加班".to_string(),
+                    kind: "deep_dive".to_string(),
                     asked: false,
                 },
                 SuggestedQuestion {
                     category: "专业抽检 · 工程底子".to_string(),
                     question: "你刚才说改了 WAL 模式和写队列，如果进程突然断电，队列里还没落盘的数据怎么保证不丢？".to_string(),
                     why: "排除背八股，确认真正踩过持久化的坑".to_string(),
+                    watch_for: "绿旗：提到 fsync/事务日志/幂等重试｜红旗：含糊说框架会自动处理".to_string(),
+                    kind: "blindspot".to_string(),
                     asked: false,
                 },
             ],
@@ -218,6 +230,8 @@ pub fn demo_candidates() -> Vec<Candidate> {
             progress_summary: "AI 工具投入真实且有明确排坑案例，对短期驻场态度务实，建议继续深挖 FDE 客户沟通与系统边界。".to_string(),
             final_report: String::new(),
             last_audio_path: String::new(),
+            asked_questions: vec![],
+            covered_rubric_questions: vec![],
         },
         Candidate {
             id: "demo-2".to_string(),
@@ -241,6 +255,8 @@ pub fn demo_candidates() -> Vec<Candidate> {
                 category: "AI 真伪".to_string(),
                 question: "你用 Cursor 写前端时，遇到样式错乱或状态同步 Bug 一般怎么让它修？".to_string(),
                 why: "判断是否具备驾驭 AI 跨栈排障的能力".to_string(),
+                watch_for: "绿旗：会给最小复现/截图/日志约束｜红旗：只会反复粘贴报错碰运气".to_string(),
+                kind: "deep_dive".to_string(),
                 asked: false,
             }],
             signals: vec![],
@@ -250,6 +266,8 @@ pub fn demo_candidates() -> Vec<Candidate> {
             progress_summary: String::new(),
             final_report: String::new(),
             last_audio_path: String::new(),
+            asked_questions: vec![],
+            covered_rubric_questions: vec![],
         },
     ]
 }
@@ -315,6 +333,8 @@ pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
             category: "开场抽检".to_string(),
             question: "挑一个你简历里最有成就感的项目，讲讲你在里面亲手解决的最难的一个问题。".to_string(),
             why: "快速建立技术基准线".to_string(),
+            watch_for: "绿旗：能讲清个人职责与量化结果｜红旗：只谈团队背景不谈个人动作".to_string(),
+            kind: "deep_dive".to_string(),
             asked: false,
         }],
         signals: vec![],
@@ -324,6 +344,8 @@ pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
         progress_summary: String::new(),
         final_report: String::new(),
         last_audio_path: String::new(),
+        asked_questions: vec![],
+        covered_rubric_questions: vec![],
     };
 
     let mut list = load_candidates()?;
@@ -401,6 +423,8 @@ pub fn create_candidate(
             category: "开场抽检".to_string(),
             question: "先简单介绍一下你最近一年做得最有成就感的一个项目，以及你在里面负责的核心部分。".to_string(),
             why: "快速建立技术基准线".to_string(),
+            watch_for: "绿旗：能讲清个人职责与量化结果｜红旗：只谈团队背景不谈个人动作".to_string(),
+            kind: "deep_dive".to_string(),
             asked: false,
         }],
         signals: vec![],
@@ -410,6 +434,8 @@ pub fn create_candidate(
         progress_summary: String::new(),
         final_report: String::new(),
         last_audio_path: String::new(),
+        asked_questions: vec![],
+        covered_rubric_questions: vec![],
     };
     let mut list = load_candidates()?;
     list.insert(0, cand.clone());
@@ -582,6 +608,8 @@ pub fn create_candidate_in_position(
             category: "开场抽检".to_string(),
             question: "先简单介绍一下你最近一年做得最有成就感的一个项目，以及你在里面负责的核心部分。".to_string(),
             why: "快速建立技术基准线".to_string(),
+            watch_for: "绿旗：能讲清个人职责与量化结果｜红旗：只谈团队背景不谈个人动作".to_string(),
+            kind: "deep_dive".to_string(),
             asked: false,
         }],
         signals: vec![],
@@ -591,6 +619,8 @@ pub fn create_candidate_in_position(
         progress_summary: String::new(),
         final_report: String::new(),
         last_audio_path: String::new(),
+        asked_questions: vec![],
+        covered_rubric_questions: vec![],
     };
     let mut list = load_positions()?;
     let target = list
@@ -655,6 +685,8 @@ pub fn import_resume_pdf_to_position(
             category: "开场抽检".to_string(),
             question: "挑一个你简历里最有成就感的项目，讲讲你在里面亲手解决的最难的一个问题。".to_string(),
             why: "快速建立技术基准线".to_string(),
+            watch_for: "绿旗：能讲清个人职责与量化结果｜红旗：只谈团队背景不谈个人动作".to_string(),
+            kind: "deep_dive".to_string(),
             asked: false,
         }],
         signals: vec![],
@@ -664,6 +696,8 @@ pub fn import_resume_pdf_to_position(
         progress_summary: String::new(),
         final_report: String::new(),
         last_audio_path: String::new(),
+        asked_questions: vec![],
+        covered_rubric_questions: vec![],
     };
 
     let mut list = load_positions()?;

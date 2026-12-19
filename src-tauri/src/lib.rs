@@ -216,8 +216,9 @@ async fn cmd_analyze_live(
     cfg: AppConfig,
     candidate: Candidate,
     rubric: Rubric,
+    elapsed_sec: Option<u32>,
 ) -> Result<AnalysisResult, String> {
-    engine::analyze_live(&cfg, &candidate, &rubric).await
+    engine::analyze_live(&cfg, &candidate, &rubric, elapsed_sec.unwrap_or(0)).await
 }
 
 #[tauri::command]
