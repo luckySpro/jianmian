@@ -1206,7 +1206,7 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.7.0</span>
+        <span class="brand-ver">v0.7.1</span>
       </div>
 
       <div class="tree-head">
@@ -1366,25 +1366,29 @@ onBeforeUnmount(() => {
 
         <div class="cockpit-grid">
           <section ref="docPaneRef" class="doc-pane">
-            <!-- 速查手卡 -->
+            <!-- 速查手卡（上下结构：头部标题+操作行，正文铺满整行宽度） -->
             <div class="cheat-strip">
-              <div style="flex:1;min-width:0;">
+              <div class="cheat-head">
                 <div class="cheat-title">
-                  <span>简历速查手卡 · {{ currentCand.tier }}</span>
+                  <span>简历速查手卡</span>
+                  <span class="tier-pill num">{{ currentCand.tier }}</span>
                   <span v-if="analysisMeta" class="muted-xs num">上次分析：{{ analysisMeta }}</span>
                 </div>
-                <div class="muted-sm">{{ currentCand.summary }}</div>
+                <div class="cheat-actions">
+                  <button class="btn-mini" @click="resumeModalOpen = true">查看简历</button>
+                  <button class="btn-mini" :disabled="uploadingAudio" @click="handleUploadAudio">
+                    {{ uploadingAudio ? "上传中…" : "上传录音" }}
+                  </button>
+                  <button class="btn-mini" @click="currentPos && openEditFor(currentPos, currentCand)">编辑</button>
+                  <button class="btn-mini" :disabled="parsingResume" @click="runParseResumeAi">
+                    {{ parsingResume ? "解析中…" : "AI 解析简历" }}
+                  </button>
+                  <button class="btn-mini" @click="deleteCurrentCandidate">删除</button>
+                </div>
               </div>
-              <div style="display:flex;gap:6px;flex-shrink:0;">
-                <button class="btn-mini" @click="resumeModalOpen = true">查看简历</button>
-                <button class="btn-mini" :disabled="uploadingAudio" @click="handleUploadAudio">
-                  {{ uploadingAudio ? "上传中…" : "上传录音" }}
-                </button>
-                <button class="btn-mini" @click="currentPos && openEditFor(currentPos, currentCand)">编辑</button>
-                <button class="btn-mini" :disabled="parsingResume" @click="runParseResumeAi">
-                  {{ parsingResume ? "解析中…" : "AI 解析简历" }}
-                </button>
-                <button class="btn-mini" @click="deleteCurrentCandidate">删除</button>
+              <p class="cheat-summary">{{ currentCand.summary }}</p>
+              <div v-if="currentCand.focus_points.length" class="cheat-focus-row">
+                <span v-for="(fp, fi) in currentCand.focus_points" :key="fi" class="focus-chip">{{ fp }}</span>
               </div>
             </div>
 
@@ -1927,7 +1931,7 @@ onBeforeUnmount(() => {
               <span><kbd>⌘ / Ctrl + Shift + H</kbd> 切换伴随浮窗</span>
               <span><kbd>⌘ / Ctrl + K</kbd> 搜索候选人</span>
             </div>
-            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.7.0</div>
+            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.7.1</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
@@ -2114,8 +2118,8 @@ onBeforeUnmount(() => {
   width: 228px; background: var(--surface-2); border-right: 1px solid var(--border);
   display: flex; flex-direction: column; padding: 16px 12px; flex-shrink: 0;
 }
-.brand-row { display: flex; align-items: baseline; justify-content: space-between; padding: 2px 8px 14px; }
-.brand-title { font-size: 14.5px; font-weight: 700; }
+.brand-row { display: flex; align-items: center; justify-content: space-between; padding: 2px 6px 14px; gap: 6px; }
+.brand-title { font-size: 13.5px; font-weight: 700; white-space: nowrap; }
 .brand-ver { font-size: 11px; color: var(--text-3); font-family: var(--mono); }
 .nav-group-label { font-size: 11px; font-weight: 600; color: var(--text-3); padding: 8px 10px 6px; letter-spacing: 0.04em; }
 .cand-list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; max-height: 40vh; }
@@ -2176,10 +2180,24 @@ onBeforeUnmount(() => {
 .cockpit-grid { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 292px; min-height: 0; }
 .doc-pane { padding: 20px 26px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
 .cheat-strip {
-  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
-  background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
+  display: flex; flex-direction: column; gap: 10px;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
 }
-.cheat-title { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; font-weight: 600; margin-bottom: 4px; }
+.cheat-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.cheat-title {
+  display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--text-1);
+}
+.cheat-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cheat-summary {
+  font-size: 13px; line-height: 1.72; color: var(--text-2); letter-spacing: 0.01em; margin: 0;
+}
+.cheat-focus-row { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 2px; }
+.focus-chip {
+  font-size: 11.5px; color: var(--text-2); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 99px; padding: 2px 9px;
+}
 .focus-card {
   background: var(--bg); border: 1px solid var(--border); border-radius: 14px;
   padding: 18px 20px; box-shadow: var(--shadow-card);
