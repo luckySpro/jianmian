@@ -15,6 +15,13 @@ import {
   generateFinalReport,
   importAudioFromPath,
   importResumesFromPaths,
+  jjAskLibrary,
+  jjCheckConnection,
+  jjInterviewAssess,
+  jjJdOptimize,
+  jjJdParse,
+  jjListLibraries,
+  jjResumeMatch,
   loadConfig,
   loadPositions,
   openFileInOs,
@@ -42,13 +49,16 @@ import type {
   Candidate,
   CliToolStatus,
   ExportFormat,
+  JjLibraryAskResult,
+  JjLibrarySummary,
+  JjMeInfo,
   Position,
   Rubric,
   VoiceprintSummary,
 } from "./types";
 
 type TabId = "cockpit" | "leaderboard" | "rubric" | "settings";
-type SettingsSubTab = "models" | "strategy" | "asr" | "general";
+type SettingsSubTab = "models" | "jjcore" | "strategy" | "asr" | "general";
 
 const activeTab = ref<TabId>("cockpit");
 const settingsSubTab = ref<SettingsSubTab>("models");
@@ -71,6 +81,18 @@ const analyzingAudio = ref(false);
 const testingEngine = ref(false);
 const detectingCli = ref(false);
 const parsingJd = ref(false);
+const optimizingJd = ref(false);
+const testingJj = ref(false);
+const jjMe = ref<JjMeInfo | null>(null);
+const jjStatusText = ref("");
+const kbModalOpen = ref(false);
+const kbList = ref<JjLibrarySummary[]>([]);
+const kbSelectedCode = ref("");
+const kbQuestion = ref("");
+const kbAsking = ref(false);
+const kbAnswer = ref<JjLibraryAskResult | null>(null);
+const vetoRulesText = ref("");
+const antiFraudText = ref("");
 const analysisMeta = ref("");
 const asrStatusMsg = ref("");
 const testResult = ref("");
@@ -140,9 +162,15 @@ async function persistAllPositions() {
   await savePositions(positions.value);
 }
 
+function syncPosFormTexts(pos: Position) {
+  rubricQuestionsText.value = pos.rubric.custom_questions.join("\n");
+  vetoRulesText.value = (pos.veto_rules ?? []).join("\n");
+  antiFraudText.value = (pos.anti_fraud_buzzwords ?? []).join("、");
+}
+
 function selectPosition(pos: Position, openRubric = false) {
   selectedPosId.value = pos.id;
-  rubricQuestionsText.value = pos.rubric.custom_questions.join("\n");
+  syncPosFormTexts(pos);
   if (!pos.candidates.some((c) => c.id === selectedId.value)) {
     selectedId.value = pos.candidates[0]?.id ?? "";
   }
@@ -151,7 +179,14 @@ function selectPosition(pos: Position, openRubric = false) {
 
 function selectCandidateNode(pos: Position, cand: Candidate) {
   selectedPosId.value = pos.id;
-  rubricQuestionsText.value = pos.rubric.custom_questions.join("\n");
+  syncPosFormTexts(pos);
+  // 自动同步岗位红线到候选人核验清单（v2 口径：红线不计分）
+  if (!cand.veto_checks) cand.veto_checks = [];
+  for (const rule of pos.veto_rules ?? []) {
+    if (!cand.veto_checks.some((v) => v.name === rule)) {
+      cand.veto_checks.push({ name: rule, status: "pending", note: "" });
+    }
+  }
   selectedId.value = cand.id;
   activeTab.value = "cockpit";
 }
@@ -304,6 +339,10 @@ function closeTopModal(): boolean {
   }
   if (audioDeviceModalOpen.value) {
     audioDeviceModalOpen.value = false;
+    return true;
+  }
+  if (kbModalOpen.value) {
+    kbModalOpen.value = false;
     return true;
   }
   return false;
@@ -624,6 +663,26 @@ async function parseCandidateInPosition(pos: Position, cand: Candidate, silent =
         asked: false,
       }));
     }
+    // 若已启用 jj-core 且岗位已生成画像，追加面前初筛匹配
+    if (config.value.jj_enabled && config.value.jj_api_key && pos.jj_profile_json && cand.resume_text) {
+      try {
+        const m = await jjResumeMatch(config.value, pos, cand);
+        cand.jj_assessment_json = m.jj_assessment_json;
+        if (m.signals.length) {
+          cand.signals = [...m.signals, ...cand.signals].slice(0, 16);
+        }
+        cand.score_trail = {
+          from_score: m.score,
+          to_score: m.score,
+          decision: m.verdict,
+          decision_reason: m.summary,
+          cleared: [],
+          new_checks: [],
+        };
+      } catch {
+        // 初筛失败不影响本地解析结果
+      }
+    }
     await persistAllPositions();
     if (!silent) showToast(`AI 简历解析完成：${cand.name}（${cand.tier}）`);
   } catch (e) {
@@ -644,10 +703,101 @@ async function runParseResumeAi() {
   }
 }
 
+async function cycleVetoStatus(idx: number) {
+  if (!currentCand.value?.veto_checks) return;
+  const item = currentCand.value.veto_checks[idx];
+  if (!item) return;
+  item.status = item.status === "pending" ? "pass" : item.status === "pass" ? "fail" : "pending";
+  await persistAllPositions();
+}
+
+async function runJjCheckConnection() {
+  if (!config.value || testingJj.value) return;
+  testingJj.value = true;
+  jjStatusText.value = "正在连接鉴见平台…";
+  try {
+    const info = await jjCheckConnection(config.value);
+    jjMe.value = info;
+    jjStatusText.value = `已连接 ${info.service_version} · ${info.app_name}${
+      info.scopes.length ? `（权限：${info.scopes.join(", ")}）` : ""
+    }`;
+    showToast("jj-core 连接验证成功");
+    if (info.has_library) {
+      kbList.value = await jjListLibraries(config.value).catch(() => []);
+      if (kbList.value[0] && !kbSelectedCode.value) kbSelectedCode.value = kbList.value[0].code;
+    }
+  } catch (e) {
+    jjMe.value = null;
+    jjStatusText.value = `连接失败：${String(e)}`;
+    showToast("jj-core 连接失败，请检查地址与 Key");
+  } finally {
+    testingJj.value = false;
+  }
+}
+
+async function handleJjOptimizeJd() {
+  if (!config.value || !currentPos.value || optimizingJd.value) return;
+  if (!jdPasteText.value.trim()) {
+    showToast("请先粘贴原始 JD 文本");
+    return;
+  }
+  optimizingJd.value = true;
+  try {
+    const optimized = await jjJdOptimize(config.value, currentPos.value.title, jdPasteText.value);
+    jdPasteText.value = optimized;
+    showToast("jj-core 已结合 B-07 模板优化 JD");
+  } catch (e) {
+    showToast(`优化 JD 失败：${String(e)}`);
+  } finally {
+    optimizingJd.value = false;
+  }
+}
+
+async function openKbLookup() {
+  kbModalOpen.value = true;
+  if (config.value && !kbList.value.length && config.value.jj_enabled && config.value.jj_api_key) {
+    try {
+      kbList.value = await jjListLibraries(config.value);
+      if (kbList.value[0]) kbSelectedCode.value = kbList.value[0].code;
+    } catch (e) {
+      showToast(`获取 V3 知识库失败：${String(e)}`);
+    }
+  }
+}
+
+async function runKbAsk() {
+  if (!config.value || !kbSelectedCode.value || !kbQuestion.value.trim() || kbAsking.value) return;
+  kbAsking.value = true;
+  kbAnswer.value = null;
+  try {
+    kbAnswer.value = await jjAskLibrary(config.value, kbSelectedCode.value, kbQuestion.value.trim());
+  } catch (e) {
+    showToast(`知识库查证失败：${String(e)}`);
+  } finally {
+    kbAsking.value = false;
+  }
+}
+
 async function runGenerateReport() {
-  if (!config.value || !currentCand.value || !rubric.value || generatingReport.value) return;
+  if (!config.value || !currentPos.value || !currentCand.value || !rubric.value || generatingReport.value) return;
   generatingReport.value = true;
   try {
+    if (config.value.jj_enabled && config.value.jj_api_key && currentPos.value.jj_profile_json) {
+      try {
+        const res = await jjInterviewAssess(config.value, currentPos.value, currentCand.value);
+        currentCand.value.score_trail = res.trail;
+        if (res.trail.decision) currentCand.value.verdict = res.trail.decision;
+        if (res.report_md) currentCand.value.final_report = res.report_md;
+        await persistAllPositions();
+        reportModalOpen.value = true;
+        showToast(
+          `jj-core 引擎重算完成（${res.trail.from_score.toFixed(1)} → ${res.trail.to_score.toFixed(1)}）`
+        );
+        return;
+      } catch (jjErr) {
+        showToast(`jj-core 重算回退本地终评：${String(jjErr)}`);
+      }
+    }
     const md = await generateFinalReport(config.value, currentCand.value, rubric.value);
     currentCand.value.final_report = md;
     await persistAllPositions();
@@ -746,9 +896,17 @@ async function handleSaveRubric() {
     .split("\n")
     .map((s) => s.trim())
     .filter(Boolean);
+  currentPos.value.veto_rules = vetoRulesText.value
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  currentPos.value.anti_fraud_buzzwords = antiFraudText.value
+    .split(/[、,，\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
   currentPos.value.title = currentPos.value.rubric.role_title.trim() || currentPos.value.title;
   await persistAllPositions();
-  showToast(`已保存岗位标准：${currentPos.value.title}`);
+  showToast(`已保存岗位标准（含红线与防雷栏）：${currentPos.value.title}`);
 }
 
 async function handleCreateCandidate() {
@@ -806,10 +964,25 @@ async function handleParseJd() {
   if (!config.value || !currentPos.value || parsingJd.value) return;
   parsingJd.value = true;
   try {
+    if (config.value.jj_enabled && config.value.jj_api_key && jdPasteText.value.trim()) {
+      try {
+        const res = await jjJdParse(config.value, currentPos.value.title, jdPasteText.value);
+        currentPos.value.rubric = res.rubric;
+        currentPos.value.title = res.rubric.role_title;
+        currentPos.value.veto_rules = res.veto_rules;
+        currentPos.value.jj_profile_json = res.jj_profile_json;
+        syncPosFormTexts(currentPos.value);
+        await persistAllPositions();
+        showToast(`jj-core 已解析 v2 岗位画像（含 ${res.veto_rules.length} 条红线必核项）`);
+        return;
+      } catch (jjErr) {
+        showToast(`jj-core 拆解回退本地引擎：${String(jjErr)}`);
+      }
+    }
     const parsed = await parseJdToRubric(config.value, jdPasteText.value, jdPdfPath.value);
     currentPos.value.rubric = parsed;
     currentPos.value.title = parsed.role_title;
-    rubricQuestionsText.value = parsed.custom_questions.join("\n");
+    syncPosFormTexts(currentPos.value);
     await persistAllPositions();
     showToast(`已自动拆解并更新岗位标准：${parsed.role_title}`);
   } catch (e) {
@@ -1206,7 +1379,7 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.7.1</span>
+        <span class="brand-ver">v0.8.0</span>
       </div>
 
       <div class="tree-head">
@@ -1355,6 +1528,9 @@ onBeforeUnmount(() => {
             <button class="btn-mini" :disabled="generatingReport" @click="runGenerateReport">
               {{ generatingReport ? "生成中…" : "终评" }}
             </button>
+            <button v-if="config?.jj_enabled" class="btn-mini" title="jj-core V3 知识库实时查证" @click="openKbLookup">
+              知识库
+            </button>
             <div class="export-group" title="按不同格式导出单人评估报告">
               <button :disabled="!!exportingFmt" @click="handleExportCandidate('docx')">Word</button>
               <button :disabled="!!exportingFmt" @click="handleExportCandidate('xlsx')">Excel</button>
@@ -1387,8 +1563,14 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <p class="cheat-summary">{{ currentCand.summary }}</p>
-              <div v-if="currentCand.focus_points.length" class="cheat-focus-row">
+              <div v-if="currentCand.focus_points.length || (currentPos?.anti_fraud_buzzwords?.length)" class="cheat-focus-row">
                 <span v-for="(fp, fi) in currentCand.focus_points" :key="fi" class="focus-chip">{{ fp }}</span>
+                <span
+                  v-for="(bw, bi) in currentPos?.anti_fraud_buzzwords ?? []"
+                  :key="'bw-' + bi"
+                  class="focus-chip warn-chip"
+                  title="面试防雷包装词：听到时注意追问具体个人动作与数据"
+                >防雷：{{ bw }}</span>
               </div>
             </div>
 
@@ -1496,9 +1678,29 @@ onBeforeUnmount(() => {
               <span class="score-big num">{{ avgScore(currentCand) }}</span>
               <span class="verdict-pill">{{ currentCand.verdict }}</span>
             </div>
+            <div v-if="currentCand.score_trail" class="trail-box num">
+              初筛 <b>{{ currentCand.score_trail.from_score.toFixed(1) }}</b> → 终评 <b>{{ currentCand.score_trail.to_score.toFixed(1) }}</b>
+              <span v-if="currentCand.score_trail.cleared.length"> · 已消疑 {{ currentCand.score_trail.cleared.length }} 项</span>
+            </div>
             <p v-if="currentCand.progress_summary" class="muted-sm" style="margin-top:-10px;">
               {{ currentCand.progress_summary }}
             </p>
+
+            <!-- v2 红线必核项（不计分，一票否决） -->
+            <div v-if="currentCand.veto_checks?.length" class="veto-box">
+              <div class="section-cap" style="margin-bottom:6px;">红线必核（v2 不计分 · 点击切换）</div>
+              <div
+                v-for="(v, vi) in currentCand.veto_checks"
+                :key="vi"
+                class="veto-row"
+                @click="cycleVetoStatus(vi)"
+              >
+                <span class="truncate">{{ v.name }}</span>
+                <span class="veto-pill" :class="v.status">
+                  {{ v.status === "pass" ? "通过" : v.status === "fail" ? "否决" : "待核" }}
+                </span>
+              </div>
+            </div>
 
             <div class="metric-list num">
               <div class="metric-row">
@@ -1658,8 +1860,11 @@ onBeforeUnmount(() => {
           <div class="form-card" style="margin-bottom: 16px;">
             <div class="section-head" style="margin:0;">
               <span style="font-size:13px;font-weight:600;">从岗位需求（JD）快速生成</span>
-              <div style="display:flex;gap:8px;">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
                 <button class="btn-mini" @click="handlePickJdFile">导入 JD 文件 (.txt/.md/.pdf)</button>
+                <button v-if="config?.jj_enabled" class="btn-mini" :disabled="optimizingJd" @click="handleJjOptimizeJd">
+                  {{ optimizingJd ? "优化中…" : "jj-core 优化 JD" }}
+                </button>
                 <button class="btn-primary-sm" :disabled="parsingJd" @click="handleParseJd">
                   {{ parsingJd ? "AI 拆解中…" : "AI 自动拆解为岗位标准" }}
                 </button>
@@ -1678,6 +1883,16 @@ onBeforeUnmount(() => {
             <label class="field"><span>性格与偏好</span><textarea v-model="rubric.key_traits" rows="2"></textarea></label>
             <label class="field"><span>务实标准</span><textarea v-model="rubric.pragmatic_bar" rows="2"></textarea></label>
             <label class="field"><span>贯穿全场的通用母题（每行一条）</span><textarea v-model="rubricQuestionsText" rows="5"></textarea></label>
+            <div class="grid-2">
+              <label class="field">
+                <span>红线一票否决必核项（v2 不计分，每行一条）</span>
+                <textarea v-model="vetoRulesText" rows="3" placeholder="例如：诚实不硬编&#10;接受客户现场短期驻场"></textarea>
+              </label>
+              <label class="field">
+                <span>面试防雷包装词（顿号或逗号分隔）</span>
+                <textarea v-model="antiFraudText" rows="3" placeholder="例如：精通、主导架构、独立负责千人级"></textarea>
+              </label>
+            </div>
           </div>
         </div>
       </section>
@@ -1697,6 +1912,7 @@ onBeforeUnmount(() => {
 
         <div class="sub-tabs">
           <button :class="{ active: settingsSubTab === 'models' }" @click="settingsSubTab = 'models'">模型与本地 CLI</button>
+          <button :class="{ active: settingsSubTab === 'jjcore' }" @click="settingsSubTab = 'jjcore'">鉴见平台 jj-core</button>
           <button :class="{ active: settingsSubTab === 'strategy' }" @click="settingsSubTab = 'strategy'">出题策略与提示词</button>
           <button :class="{ active: settingsSubTab === 'asr' }" @click="settingsSubTab = 'asr'">语音转写与声纹</button>
           <button :class="{ active: settingsSubTab === 'general' }" @click="settingsSubTab = 'general'">外观与快捷键</button>
@@ -1777,6 +1993,55 @@ onBeforeUnmount(() => {
                 <span>OpenAI 兼容 API Key</span>
                 <input v-model="config.openai_api_key" type="password" placeholder="sk-..." />
               </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子页：鉴见平台 jj-core 配置项 -->
+        <div v-else-if="settingsSubTab === 'jjcore'" class="form-card">
+          <div class="section-head" style="margin:0;">
+            <div>
+              <span style="font-size:13.5px;font-weight:600;">鉴见能力平台（jj-core）集成配置</span>
+              <p class="muted-xs" style="margin-top:2px;">
+                全配置化接入：开启后自动优先使用平台 v2 岗位画像、JD 优化、初筛匹配、面后引擎重算（FromScore → ToScore）与 V3 知识库；关闭或断网时无缝走本地离线引擎。
+              </p>
+            </div>
+            <button class="btn-primary-sm" :disabled="testingJj" @click="runJjCheckConnection">
+              {{ testingJj ? "验证中…" : "验证连接与权限" }}
+            </button>
+          </div>
+
+          <div v-if="jjStatusText" class="test-banner" style="margin:0;">{{ jjStatusText }}</div>
+
+          <label class="strategy-item">
+            <input v-model="config.jj_enabled" type="checkbox" />
+            <div>
+              <b>启用 jj-core 平台增强引擎</b>
+              <p class="muted-xs">勾选并填好下方服务地址与 API Key 后生效（记得点击右上角「保存全局设置」）。</p>
+            </div>
+          </label>
+
+          <div class="grid-2">
+            <label class="field">
+              <span>jj-core 服务地址（Base URL，不带 /core）</span>
+              <input v-model="config.jj_base_url" placeholder="http://127.0.0.1:9010" />
+            </label>
+            <label class="field">
+              <span>API Key（管理后台创建，格式 jjk_xxx.secret）</span>
+              <input v-model="config.jj_api_key" type="password" placeholder="jjk_..." />
+            </label>
+            <label class="field">
+              <span>默认终端用户标识（X-JJ-Subject，用于计量记账）</span>
+              <input v-model="config.jj_subject" placeholder="user:interviewer" />
+            </label>
+            <div class="field">
+              <span>已检测到的能力范围</span>
+              <div class="muted-xs" style="padding-top:8px;">
+                <template v-if="jjMe">
+                  版本 {{ jjMe.service_version }} ｜ 引擎：{{ jjMe.has_engine ? "已授权" : "未授权" }} ｜ V3 知识库：{{ jjMe.has_library ? "已授权" : "未授权" }}
+                </template>
+                <template v-else>点击右上角「验证连接与权限」检测当前地址与 Key</template>
+              </div>
             </div>
           </div>
         </div>
@@ -1931,7 +2196,7 @@ onBeforeUnmount(() => {
               <span><kbd>⌘ / Ctrl + Shift + H</kbd> 切换伴随浮窗</span>
               <span><kbd>⌘ / Ctrl + K</kbd> 搜索候选人</span>
             </div>
-            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.7.1</div>
+            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.0</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
@@ -2022,6 +2287,43 @@ onBeforeUnmount(() => {
           </select>
         </label>
         <button class="btn-primary-sm" style="margin-top:4px;padding:9px;" @click="handleCreateCandidate">创建并进入面试</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- V3 知识库实时查证弹窗（Esc 可关闭） -->
+  <div v-if="kbModalOpen" class="modal-mask" @click.self="kbModalOpen = false">
+    <div class="modal-box" style="max-width:600px;">
+      <div class="modal-head">
+        <b>jj-core V3 知识库实时查证</b>
+        <button class="btn-mini" @click="kbModalOpen = false">关闭</button>
+      </div>
+      <div style="padding:18px;display:flex;flex-direction:column;gap:12px;">
+        <div class="grid-2">
+          <label class="field">
+            <span>选择已订阅的知识库</span>
+            <select v-model="kbSelectedCode">
+              <option v-if="!kbList.length" value="">（暂无可用库，请先在全局设置验证 library 权限）</option>
+              <option v-for="k in kbList" :key="k.code" :value="k.code">{{ k.name || k.code }}</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>查证问题（回车提问）</span>
+            <input v-model="kbQuestion" placeholder="例如：试用期考核红线标准是什么？" @keyup.enter="runKbAsk" />
+          </label>
+        </div>
+        <button class="btn-primary-sm" :disabled="kbAsking || !kbSelectedCode" @click="runKbAsk">
+          {{ kbAsking ? "查证中…" : "向知识库查证" }}
+        </button>
+        <div v-if="kbAnswer" class="form-card" style="padding:14px;">
+          <div v-if="!kbAnswer.enough" class="eyebrow warn" style="margin-bottom:4px;">
+            ● 知识库资料不足（enough=false），以下为谨慎提示，请勿臆测
+          </div>
+          <div style="font-size:13px;line-height:1.7;white-space:pre-wrap;">{{ kbAnswer.answer || "未检索到匹配原文" }}</div>
+          <div v-if="kbAnswer.cites.length" class="muted-xs" style="margin-top:6px;">
+            引用来源：{{ kbAnswer.cites.join(" ｜ ") }}
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -2486,6 +2788,25 @@ kbd {
   background: var(--surface); border: 1px solid var(--border-strong); border-radius: 5px;
   padding: 1px 6px; font-family: var(--mono); font-size: 11px; color: var(--text-1);
 }
+.focus-chip.warn-chip { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+.trail-box {
+  font-size: 12px; color: var(--brand); background: var(--brand-soft);
+  padding: 6px 10px; border-radius: 8px; margin-top: -10px;
+}
+.veto-box {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.veto-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 12px; color: var(--text-2); cursor: pointer;
+}
+.veto-pill {
+  font-size: 10.5px; font-weight: 600; padding: 1px 7px; border-radius: 99px; flex-shrink: 0;
+  background: var(--surface-2); color: var(--text-3);
+}
+.veto-pill.pass { background: var(--live-soft); color: var(--live); }
+.veto-pill.fail { background: var(--danger-soft); color: var(--danger); }
 .resume-editor {
   flex: 1; min-height: 360px; border: none; outline: none; resize: none;
   padding: 16px 20px; background: var(--surface); color: var(--text-1);

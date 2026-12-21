@@ -34,6 +34,46 @@ export interface AppConfig {
   q_lock_active_on_refresh: boolean;
   q_target_duration_min: number;
   q_custom_rules: string;
+  jj_enabled: boolean;
+  jj_base_url: string;
+  jj_api_key: string;
+  jj_subject: string;
+}
+
+export interface JjMeInfo {
+  service_version: string;
+  app_name: string;
+  tenant_name: string;
+  scopes: string[];
+  has_engine: boolean;
+  has_library: boolean;
+}
+
+export interface JjLibrarySummary {
+  code: string;
+  name: string;
+  description: string;
+}
+
+export interface JjLibraryAskResult {
+  enough: boolean;
+  answer: string;
+  cites: string[];
+}
+
+export interface VetoCheck {
+  name: string;
+  status: "pending" | "pass" | "fail" | string;
+  note: string;
+}
+
+export interface ScoreTrail {
+  from_score: number;
+  to_score: number;
+  decision: string;
+  decision_reason: string;
+  cleared: string[];
+  new_checks: string[];
 }
 
 export interface AudioDeviceItem {
@@ -108,6 +148,9 @@ export interface Candidate {
   last_audio_path: string;
   asked_questions?: string[];
   covered_rubric_questions?: string[];
+  veto_checks?: VetoCheck[];
+  jj_assessment_json?: unknown;
+  score_trail?: ScoreTrail | null;
 }
 
 export type ExportFormat = "md" | "docx" | "xlsx" | "pdf";
@@ -119,6 +162,10 @@ export interface Position {
   expanded: boolean;
   rubric: Rubric;
   candidates: Candidate[];
+  veto_rules?: string[];
+  anti_fraud_buzzwords?: string[];
+  anti_fraud_alerts?: string[];
+  jj_profile_json?: unknown;
 }
 
 export interface AnalysisResult {

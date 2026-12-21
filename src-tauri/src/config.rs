@@ -47,6 +47,23 @@ pub struct AppConfig {
     pub q_target_duration_min: u32,
     #[serde(default)]
     pub q_custom_rules: String,
+    /// 鉴见能力平台（jj-core）集成配置项（全部在界面内维护，默认关闭保持离线可用）
+    #[serde(default)]
+    pub jj_enabled: bool,
+    #[serde(default = "default_jj_base_url")]
+    pub jj_base_url: String,
+    #[serde(default)]
+    pub jj_api_key: String,
+    #[serde(default = "default_jj_subject")]
+    pub jj_subject: String,
+}
+
+fn default_jj_base_url() -> String {
+    "http://127.0.0.1:9010".to_string()
+}
+
+fn default_jj_subject() -> String {
+    "user:interviewer".to_string()
 }
 
 fn default_true() -> bool {
@@ -89,6 +106,10 @@ impl Default for AppConfig {
             q_lock_active_on_refresh: true,
             q_target_duration_min: 30,
             q_custom_rules: String::new(),
+            jj_enabled: false,
+            jj_base_url: "http://127.0.0.1:9010".to_string(),
+            jj_api_key: String::new(),
+            jj_subject: "user:interviewer".to_string(),
         }
     }
 }

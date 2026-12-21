@@ -11,10 +11,14 @@ import type {
   Candidate,
   CliToolStatus,
   ExportFormat,
+  JjLibraryAskResult,
+  JjLibrarySummary,
+  JjMeInfo,
   ParsedResumeMeta,
   Position,
   RadarSignal,
   Rubric,
+  ScoreTrail,
   VoiceprintSummary,
 } from "./types";
 
@@ -62,6 +66,10 @@ export async function loadConfig(): Promise<AppConfig> {
     q_lock_active_on_refresh: true,
     q_target_duration_min: 30,
     q_custom_rules: "",
+    jj_enabled: false,
+    jj_base_url: "http://127.0.0.1:9010",
+    jj_api_key: "",
+    jj_subject: "user:interviewer",
   };
 }
 
@@ -404,6 +412,67 @@ export async function exportLeaderboardToFile(
   }
   await navigator.clipboard?.writeText(md).catch(() => {});
   return "clipboard";
+}
+
+export async function jjCheckConnection(cfg: AppConfig): Promise<JjMeInfo> {
+  if (!isTauri()) throw new Error("请在桌面端验证 jj-core 连接");
+  return invoke<JjMeInfo>("cmd_jj_check_connection", { cfg });
+}
+
+export async function jjJdParse(
+  cfg: AppConfig,
+  title: string,
+  jdText: string
+): Promise<{ rubric: Rubric; veto_rules: string[]; jj_profile_json: unknown; profile_md: string }> {
+  if (!isTauri()) throw new Error("请在桌面端调用 jj-core");
+  return invoke("cmd_jj_jd_parse", { cfg, title, jdText });
+}
+
+export async function jjJdOptimize(
+  cfg: AppConfig,
+  title: string,
+  jdText: string
+): Promise<string> {
+  if (!isTauri()) throw new Error("请在桌面端调用 jj-core");
+  return invoke<string>("cmd_jj_jd_optimize", { cfg, title, jdText });
+}
+
+export async function jjResumeMatch(
+  cfg: AppConfig,
+  position: Position,
+  candidate: Candidate
+): Promise<{
+  score: number;
+  verdict: string;
+  summary: string;
+  signals: RadarSignal[];
+  jj_assessment_json: unknown;
+}> {
+  if (!isTauri()) throw new Error("请在桌面端调用 jj-core");
+  return invoke("cmd_jj_resume_match", { cfg, position, candidate });
+}
+
+export async function jjInterviewAssess(
+  cfg: AppConfig,
+  position: Position,
+  candidate: Candidate
+): Promise<{ trail: ScoreTrail; report_md: string }> {
+  if (!isTauri()) throw new Error("请在桌面端调用 jj-core");
+  return invoke("cmd_jj_interview_assess", { cfg, position, candidate });
+}
+
+export async function jjListLibraries(cfg: AppConfig): Promise<JjLibrarySummary[]> {
+  if (!isTauri()) return [];
+  return invoke<JjLibrarySummary[]>("cmd_jj_list_libraries", { cfg });
+}
+
+export async function jjAskLibrary(
+  cfg: AppConfig,
+  code: string,
+  question: string
+): Promise<JjLibraryAskResult> {
+  if (!isTauri()) throw new Error("请在桌面端调用 V3 知识库");
+  return invoke<JjLibraryAskResult>("cmd_jj_ask_library", { cfg, code, question });
 }
 
 export async function checkAgyAuth(cfg: AppConfig): Promise<string> {

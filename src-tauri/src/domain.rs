@@ -94,6 +94,26 @@ pub struct RadarSignal {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VetoCheck {
+    pub name: String,
+    pub status: String, // "pending" | "pass" | "fail"
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoreTrail {
+    pub from_score: f64,
+    pub to_score: f64,
+    pub decision: String,
+    pub decision_reason: String,
+    #[serde(default)]
+    pub cleared: Vec<String>,
+    #[serde(default)]
+    pub new_checks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Candidate {
     pub id: String,
     pub name: String,
@@ -122,6 +142,15 @@ pub struct Candidate {
     pub asked_questions: Vec<String>,
     #[serde(default)]
     pub covered_rubric_questions: Vec<String>,
+    /// v2 口径红线必核项（不计入五维加权分，一票否决）
+    #[serde(default)]
+    pub veto_checks: Vec<VetoCheck>,
+    /// jj-core 初筛匹配结果快照（供面后 interview-assess 重算）
+    #[serde(default)]
+    pub jj_assessment_json: Option<serde_json::Value>,
+    /// 面前初筛分 → 面后终评分演变轨迹
+    #[serde(default)]
+    pub score_trail: Option<ScoreTrail>,
 }
 
 fn rubric_path() -> Result<PathBuf, String> {
@@ -232,6 +261,12 @@ pub fn demo_candidates() -> Vec<Candidate> {
             last_audio_path: String::new(),
             asked_questions: vec![],
             covered_rubric_questions: vec![],
+            veto_checks: vec![
+                VetoCheck { name: "诚实不硬编（简历与口述一致）".to_string(), status: "pass".to_string(), note: "排坑细节自洽".to_string() },
+                VetoCheck { name: "接受 1–2 个月客户现场驻场".to_string(), status: "pass".to_string(), note: "明确表示可接受".to_string() },
+            ],
+            jj_assessment_json: None,
+            score_trail: None,
         },
         Candidate {
             id: "demo-2".to_string(),
@@ -268,6 +303,12 @@ pub fn demo_candidates() -> Vec<Candidate> {
             last_audio_path: String::new(),
             asked_questions: vec![],
             covered_rubric_questions: vec![],
+            veto_checks: vec![
+                VetoCheck { name: "诚实不硬编（简历与口述一致）".to_string(), status: "pending".to_string(), note: String::new() },
+                VetoCheck { name: "接受 1–2 个月客户现场驻场".to_string(), status: "pending".to_string(), note: String::new() },
+            ],
+            jj_assessment_json: None,
+            score_trail: None,
         },
     ]
 }
@@ -346,6 +387,9 @@ pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
         last_audio_path: String::new(),
         asked_questions: vec![],
         covered_rubric_questions: vec![],
+        veto_checks: vec![],
+        jj_assessment_json: None,
+        score_trail: None,
     };
 
     let mut list = load_candidates()?;
@@ -436,6 +480,9 @@ pub fn create_candidate(
         last_audio_path: String::new(),
         asked_questions: vec![],
         covered_rubric_questions: vec![],
+        veto_checks: vec![],
+        jj_assessment_json: None,
+        score_trail: None,
     };
     let mut list = load_candidates()?;
     list.insert(0, cand.clone());
@@ -513,6 +560,17 @@ pub struct Position {
     pub expanded: bool,
     pub rubric: Rubric,
     pub candidates: Vec<Candidate>,
+    /// v2 口径红线必核项（不计分，一票否决）
+    #[serde(default)]
+    pub veto_rules: Vec<String>,
+    /// 面试防雷栏：高频包装词与防雷提醒
+    #[serde(default)]
+    pub anti_fraud_buzzwords: Vec<String>,
+    #[serde(default)]
+    pub anti_fraud_alerts: Vec<String>,
+    /// jj-core 返回的规范化 JDProfile（启用平台时自动透传）
+    #[serde(default)]
+    pub jj_profile_json: Option<serde_json::Value>,
 }
 
 fn default_true() -> bool {
@@ -542,6 +600,13 @@ pub fn load_positions() -> Result<Vec<Position>, String> {
         expanded: true,
         rubric,
         candidates,
+        veto_rules: vec![
+            "诚实不硬编（简历与口述一致）".to_string(),
+            "接受 1–2 个月客户现场驻场".to_string(),
+        ],
+        anti_fraud_buzzwords: vec!["精通".to_string(), "主导架构".to_string(), "独立负责千人级".to_string()],
+        anti_fraud_alerts: vec!["警惕只讲团队背景不讲个人具体动作与排坑细节".to_string()],
+        jj_profile_json: None,
     }];
     atomic_write_json(&path, &initial)?;
     Ok(initial)
@@ -563,6 +628,10 @@ pub fn create_position(title: Option<&str>, rubric: Option<Rubric>) -> Result<Po
         expanded: true,
         rubric: r,
         candidates: vec![],
+        veto_rules: vec![],
+        anti_fraud_buzzwords: vec![],
+        anti_fraud_alerts: vec![],
+        jj_profile_json: None,
     };
     let mut list = load_positions()?;
     list.insert(0, pos.clone());
@@ -621,6 +690,9 @@ pub fn create_candidate_in_position(
         last_audio_path: String::new(),
         asked_questions: vec![],
         covered_rubric_questions: vec![],
+        veto_checks: vec![],
+        jj_assessment_json: None,
+        score_trail: None,
     };
     let mut list = load_positions()?;
     let target = list
@@ -698,6 +770,9 @@ pub fn import_resume_pdf_to_position(
         last_audio_path: String::new(),
         asked_questions: vec![],
         covered_rubric_questions: vec![],
+        veto_checks: vec![],
+        jj_assessment_json: None,
+        score_trail: None,
     };
 
     let mut list = load_positions()?;

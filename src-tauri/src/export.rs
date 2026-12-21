@@ -95,6 +95,35 @@ fn build_candidate_doc(cand: &Candidate, rubric: &Rubric) -> DocModel {
         },
     ];
 
+    if !cand.veto_checks.is_empty() {
+        blocks.push(DocBlock::Heading("二（附）、红线必核项（v2 口径，不计入总分，一票否决）".to_string()));
+        blocks.push(DocBlock::Table {
+            headers: vec!["红线条目".to_string(), "核验结论".to_string(), "备注".to_string()],
+            rows: cand
+                .veto_checks
+                .iter()
+                .map(|v| {
+                    let st = match v.status.as_str() {
+                        "pass" => "通过",
+                        "fail" => "一票否决/淘汰",
+                        _ => "待核验",
+                    };
+                    vec![v.name.clone(), st.to_string(), v.note.clone()]
+                })
+                .collect(),
+        });
+    }
+
+    if let Some(ref trail) = cand.score_trail {
+        blocks.push(DocBlock::Heading("二（附）、面前初筛 → 面后引擎重算演变".to_string()));
+        blocks.push(DocBlock::Bullets(vec![
+            format!("分数变化：{:.1} → {:.1}", trail.from_score, trail.to_score),
+            format!("最终决策：{}（{}）", trail.decision, trail.decision_reason),
+            format!("已消除疑点：{}", if trail.cleared.is_empty() { "无".to_string() } else { trail.cleared.join("；") }),
+            format!("新增核查项：{}", if trail.new_checks.is_empty() { "无".to_string() } else { trail.new_checks.join("；") }),
+        ]));
+    }
+
     if !cand.signals.is_empty() {
         blocks.push(DocBlock::Heading("三、原声对照复核与简历核验雷达".to_string()));
         blocks.push(DocBlock::Table {
@@ -753,6 +782,10 @@ mod tests {
             expanded: true,
             rubric: rubric.clone(),
             candidates: demo_candidates(),
+            veto_rules: vec![],
+            anti_fraud_buzzwords: vec![],
+            anti_fraud_alerts: vec![],
+            jj_profile_json: None,
         };
         let dir = std::env::temp_dir();
         let docx_path = dir.join("ic_unit_test.docx");

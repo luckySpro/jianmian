@@ -4,6 +4,7 @@ mod config;
 mod domain;
 mod engine;
 mod export;
+mod jj_client;
 mod storage;
 mod update;
 mod voiceprint;
@@ -12,8 +13,10 @@ use asr::AsrManager;
 use base64::Engine as _;
 use cli_detect::CliToolStatus;
 use config::AppConfig;
-use domain::{Candidate, Position, RadarSignal, Rubric};
+use domain::{Candidate, Position, RadarSignal, Rubric, ScoreTrail, VetoCheck};
 use engine::{AnalysisResult, ParsedResumeMeta};
+use jj_client::{JjLibraryAskResult, JjLibrarySummary, JjMeInfo};
+use serde::Serialize;
 use std::fs;
 use tauri::{LogicalSize, Manager, Size, State};
 use update::{UpdatePolicy, UpdateState};
@@ -206,6 +209,257 @@ fn cmd_check_update_policy(policy: UpdatePolicy) -> UpdateState {
     update::evaluate_update(env!("CARGO_PKG_VERSION"), &policy)
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct JjJdParseResult {
+    rubric: Rubric,
+    veto_rules: Vec<String>,
+    jj_profile_json: serde_json::Value,
+    profile_md: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct JjResumeMatchResult {
+    score: f64,
+    verdict: String,
+    summary: String,
+    signals: Vec<RadarSignal>,
+    jj_assessment_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct JjInterviewAssessResult {
+    trail: ScoreTrail,
+    report_md: String,
+}
+
+#[tauri::command]
+async fn cmd_jj_check_connection(cfg: AppConfig) -> Result<JjMeInfo, String> {
+    jj_client::check_connection(&cfg).await
+}
+
+#[tauri::command]
+async fn cmd_jj_jd_parse(
+    cfg: AppConfig,
+    title: String,
+    jd_text: String,
+) -> Result<JjJdParseResult, String> {
+    let data = jj_client::jd_parse(&cfg, &title, &jd_text).await?;
+    let prof = data.get("profile").cloned().unwrap_or(data.clone());
+    let profile_md = data["profile_md"].as_str().unwrap_or("").to_string();
+
+    let mut veto_rules = Vec::new();
+    let mut comp_names = Vec::new();
+    if let Some(arr) = prof["competencies"].as_array() {
+        for c in arr {
+            let name = c["name"].as_str().unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            if c["veto"].as_bool().unwrap_or(false) {
+                veto_rules.push(name.to_string());
+            } else {
+                comp_names.push(name.to_string());
+            }
+        }
+    }
+    let must_have: Vec<String> = prof["must_have"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+
+    let role_title = prof["title"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&title)
+        .to_string();
+    let summary = prof["summary"].as_str().unwrap_or("").to_string();
+    let mut def = Rubric {
+        role_title,
+        ..Rubric::default()
+    };
+    if !summary.is_empty() {
+        def.core_goal = summary;
+    }
+    if !comp_names.is_empty() {
+        def.key_traits = format!("核心胜任力：{}", comp_names.join("、"));
+    }
+    if !must_have.is_empty() {
+        def.pragmatic_bar = format!("必备要求：{}", must_have.join("；"));
+    }
+
+    Ok(JjJdParseResult {
+        rubric: def,
+        veto_rules,
+        jj_profile_json: prof,
+        profile_md,
+    })
+}
+
+#[tauri::command]
+async fn cmd_jj_jd_optimize(
+    cfg: AppConfig,
+    title: String,
+    jd_text: String,
+) -> Result<String, String> {
+    let data = jj_client::jd_optimize(&cfg, &title, &jd_text).await?;
+    data["jd"]
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| "jj-core 未返回优化后的 JD 文本".to_string())
+}
+
+#[tauri::command]
+async fn cmd_jj_resume_match(
+    cfg: AppConfig,
+    position: Position,
+    candidate: Candidate,
+) -> Result<JjResumeMatchResult, String> {
+    let prof = position
+        .jj_profile_json
+        .ok_or_else(|| "当前岗位尚未通过 jj-core 解析生成岗位画像，请先在「岗位列表 / JD」点击拆解".to_string())?;
+    let data = jj_client::resume_match(&cfg, &prof, &candidate.resume_text).await?;
+    let result = data.get("result").cloned().unwrap_or(data.clone());
+    let score = result["score"]
+        .as_f64()
+        .or_else(|| result["total_score"].as_f64())
+        .unwrap_or(60.0);
+    let verdict = result["level"]
+        .as_str()
+        .or_else(|| result["recommendation"].as_str())
+        .unwrap_or("已初筛")
+        .to_string();
+    let summary = result["summary"].as_str().unwrap_or("").to_string();
+
+    let mut signals = Vec::new();
+    if let Some(arr) = result["suspicions"].as_array() {
+        for s in arr {
+            let text = s
+                .as_str()
+                .map(|x| x.to_string())
+                .or_else(|| s["detail"].as_str().map(|x| x.to_string()))
+                .or_else(|| s["title"].as_str().map(|x| x.to_string()))
+                .unwrap_or_default();
+            if !text.is_empty() {
+                signals.push(RadarSignal {
+                    kind: "warn".to_string(),
+                    title: "jj-core 初筛疑点".to_string(),
+                    detail: text,
+                });
+            }
+        }
+    }
+    Ok(JjResumeMatchResult {
+        score,
+        verdict,
+        summary,
+        signals,
+        jj_assessment_json: result,
+    })
+}
+
+#[tauri::command]
+async fn cmd_jj_interview_assess(
+    cfg: AppConfig,
+    position: Position,
+    candidate: Candidate,
+) -> Result<JjInterviewAssessResult, String> {
+    let prof = position
+        .jj_profile_json
+        .ok_or_else(|| "当前岗位缺少 jj-core 岗位画像，请先在「岗位列表 / JD」通过 jj-core 解析".to_string())?;
+    let mut notes = String::new();
+    for u in &candidate.utterances {
+        let role = if u.role == "interviewer" { "面试官" } else { &candidate.name };
+        notes.push_str(&format!("[{}] {}: {}\n", u.ts, role, u.text));
+    }
+    if !candidate.signals.is_empty() {
+        notes.push_str("\n【原声对照复核与核验信号】\n");
+        for s in &candidate.signals {
+            notes.push_str(&format!("- [{}] {}: {}\n", s.kind, s.title, s.detail));
+        }
+    }
+    if !candidate.veto_checks.is_empty() {
+        notes.push_str("\n【红线必核项核验结果】\n");
+        for v in &candidate.veto_checks {
+            notes.push_str(&format!("- {}：{}（{}）\n", v.name, v.status, v.note));
+        }
+    }
+
+    let data = jj_client::interview_assess(
+        &cfg,
+        &candidate.name,
+        &prof,
+        candidate.jj_assessment_json.as_ref(),
+        &notes,
+    )
+    .await?;
+
+    let cleared: Vec<String> = data["cleared"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    x.as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| x["item"].as_str().map(|s| s.to_string()))
+                        .or_else(|| x["reason"].as_str().map(|s| s.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let new_checks: Vec<String> = data["new_checks"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+
+    let trail = ScoreTrail {
+        from_score: data["from_score"].as_f64().unwrap_or(0.0),
+        to_score: data["to_score"].as_f64().unwrap_or(0.0),
+        decision: data["decision_name"]
+            .as_str()
+            .or_else(|| data["decision"].as_str())
+            .unwrap_or("已重算")
+            .to_string(),
+        decision_reason: data["decision_reason"].as_str().unwrap_or("").to_string(),
+        cleared,
+        new_checks,
+    };
+    let report_md = data["report_md"]
+        .as_str()
+        .or_else(|| data["summary"].as_str())
+        .unwrap_or("")
+        .to_string();
+
+    Ok(JjInterviewAssessResult { trail, report_md })
+}
+
+#[tauri::command]
+async fn cmd_jj_list_libraries(cfg: AppConfig) -> Result<Vec<JjLibrarySummary>, String> {
+    jj_client::list_libraries(&cfg).await
+}
+
+#[tauri::command]
+async fn cmd_jj_ask_library(
+    cfg: AppConfig,
+    code: String,
+    question: String,
+) -> Result<JjLibraryAskResult, String> {
+    jj_client::ask_library(&cfg, &code, &question).await
+}
+
+#[tauri::command]
+fn cmd_sync_veto_checks(position: Position, mut candidate: Candidate) -> Candidate {
+    for rule in &position.veto_rules {
+        if !candidate.veto_checks.iter().any(|v| &v.name == rule) {
+            candidate.veto_checks.push(VetoCheck {
+                name: rule.clone(),
+                status: "pending".to_string(),
+                note: String::new(),
+            });
+        }
+    }
+    candidate
+}
+
 #[tauri::command]
 async fn cmd_test_engine(cfg: AppConfig) -> Result<String, String> {
     engine::test_engine(&cfg).await
@@ -367,6 +621,14 @@ pub fn run() {
             cmd_export_leaderboard,
             cmd_write_text_file,
             cmd_check_update_policy,
+            cmd_jj_check_connection,
+            cmd_jj_jd_parse,
+            cmd_jj_jd_optimize,
+            cmd_jj_resume_match,
+            cmd_jj_interview_assess,
+            cmd_jj_list_libraries,
+            cmd_jj_ask_library,
+            cmd_sync_veto_checks,
             cmd_test_engine,
             cmd_check_agy_auth,
             cmd_parse_jd_to_rubric,
