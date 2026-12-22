@@ -613,6 +613,10 @@ impl AsrManager {
         Ok(())
     }
 
+    pub async fn is_running(&self) -> bool {
+        !self.sessions.lock().await.is_empty()
+    }
+
     pub async fn push_pcm_base64(
         &self,
         app: &AppHandle,

@@ -7,11 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号（如 0.8.1）"
+        description: "版本号（如 0.9.0，需与 tauri.conf.json 一致）"
         required: true
         type: string
+      publish:
+        description: "是否发布；不勾选则只打包和检查，不创建版本"
+        required: false
+        default: true
+        type: boolean
       force:
-        description: "是否设为强制升级（将 minimum 设为本次版本）"
+        description: "是否设为强制升级（低于本版本的用户必须升级）"
         required: false
         default: false
         type: boolean
@@ -20,7 +25,43 @@ permissions:
   contents: write
 
 jobs:
+  prepare:
+    name: Prepare release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      release_id: ${{ steps.release.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check version, signing key and release notes
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          VER="${INPUT_VERSION:-${GITHUB_REF_NAME#v}}"
+          CONF=$(jq -r .version src-tauri/tauri.conf.json)
+          [ "$VER" = "$CONF" ] || { echo "::error::版本号 $VER 与 tauri.conf.json 的 $CONF 不一致"; exit 1; }
+          [ -n "$SIGNING_KEY" ] || { echo "::error::缺少 TAURI_SIGNING_PRIVATE_KEY，无法生成升级包"; exit 1; }
+          [ -f "docs/release-notes/v$VER.md" ] || { echo "::error::缺少 docs/release-notes/v$VER.md"; exit 1; }
+          echo "TAG=v$VER" >> "$GITHUB_ENV"
+
+      # 先建草稿，四端都成功后才公开，避免用户升级到缺少安装包的版本
+      - name: Create draft release
+        id: release
+        if: github.event_name == 'push' || inputs.publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Interview Copilot $TAG" --notes-file "docs/release-notes/$TAG.md"
+          fi
+          [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "true" ] || { echo "::error::$TAG 已经发布，请换新版本号"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_id=$(gh release view "$TAG" --json databaseId --jq .databaseId)" >> "$GITHUB_OUTPUT"
+
   build-tauri:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -28,11 +69,11 @@ jobs:
           - name: macOS Apple Silicon (arm64)
             platform: macos-latest
             rust_target: aarch64-apple-darwin
-            args: "--target aarch64-apple-darwin --bundles dmg"
+            args: "--target aarch64-apple-darwin --bundles app,dmg"
           - name: macOS Intel (x64)
             platform: macos-latest
             rust_target: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin --bundles dmg"
+            args: "--target x86_64-apple-darwin --bundles app,dmg"
           - name: Windows (x64)
             platform: windows-latest
             rust_target: ""
@@ -45,18 +86,6 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Resolve release version
-        id: meta
-        shell: bash
-        run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            VER="${{ inputs.version }}"
-          else
-            VER="${GITHUB_REF_NAME#v}"
-          fi
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v4
         with:
@@ -85,17 +114,56 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ steps.meta.outputs.tag }}
-          releaseName: "Interview Copilot ${{ steps.meta.outputs.tag }}"
-          releaseBody: |
-            ## Interview Copilot ${{ steps.meta.outputs.tag }}（M&J Group）
-
-            跨平台桌面端发行版，包含：
-            - **macOS (Apple Silicon / Intel)**：`.dmg`
-            - **Windows (x64)**：`.exe` (NSIS) / `.msi`
-            - **Linux (x64)**：`.AppImage` / `.deb`
-
-            详见仓库内 `docs/v0.1/PROGRESS.md` 更新记录。
-          releaseDraft: false
-          prerelease: false
+          tagName: ${{ needs.prepare.outputs.tag }}
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          releaseDraft: true
           args: ${{ matrix.args }}
+
+      # 没有 Apple 开发者证书时使用本地（ad-hoc）签名。签名不完整的包会被 macOS 判为“已损坏”，
+      # 用户连“仍要打开”都看不到，所以必须检查
+      - name: Verify macOS bundle signature
+        if: runner.os == 'macOS'
+        run: |
+          BUNDLE="src-tauri/target/${{ matrix.rust_target }}/release/bundle"
+          MNT=$(mktemp -d)
+          hdiutil attach "$BUNDLE"/dmg/*.dmg -mountpoint "$MNT" -nobrowse -readonly
+          codesign --verify --deep --strict --verbose=2 "$MNT"/*.app
+          codesign -dv --verbose=2 "$MNT"/*.app
+          hdiutil detach "$MNT"
+          OUT=$(mktemp -d)
+          tar -xzf "$BUNDLE"/macos/*.app.tar.gz -C "$OUT"
+          codesign --verify --deep --strict --verbose=2 "$OUT"/*.app
+
+  publish:
+    name: Publish release
+    needs: [prepare, build-tauri]
+    if: needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      FORCE: ${{ inputs.force || false }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check update manifest and publish
+        run: |
+          gh release download "$TAG" -p latest.json -O raw.json
+          jq --arg base "https://github.com/$GH_REPO/releases/download/$TAG/" \
+             --arg ver "${TAG#v}" --argjson force "$FORCE" \
+             --rawfile notes "docs/release-notes/$TAG.md" '
+            .notes = $notes
+            | .platforms |= map_values(.url |= $base + (split("/") | last))
+            | if $force then .minimum = $ver else . end' raw.json > latest.json
+          jq . latest.json
+          [ "$(jq -r .version latest.json)" = "${TAG#v}" ]
+          ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          for p in darwin-aarch64 darwin-x86_64 windows-x86_64 linux-x86_64; do
+            jq -e --arg p "$p" '.platforms[$p].signature | length > 0' latest.json >/dev/null || { echo "::error::升级清单缺少 $p"; exit 1; }
+          done
+          for f in $(jq -r '.platforms[].url | split("/") | last' latest.json); do
+            grep -Fxq "$f" <<< "$ASSETS" || { echo "::error::发布页缺少文件 $f"; exit 1; }
+          done
+          gh release upload "$TAG" latest.json --clobber
+          gh release edit "$TAG" --draft=false --latest

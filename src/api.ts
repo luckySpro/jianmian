@@ -24,6 +24,7 @@ import type {
   RadarSignal,
   Rubric,
   ScoreTrail,
+  UpdateInfo,
   VoiceprintSummary,
 } from "./types";
 
@@ -634,6 +635,26 @@ export async function subscribeAsrEvents(handlers: {
   const u4 = await listen<AudioSlicePayload>("audio-calibration", (e) => handlers.onAudioSlice(e.payload));
   const u5 = await listen<string>("asr-error", (e) => handlers.onError(e.payload));
   return [u1, u2, u3, u4, u5];
+}
+
+/** 检查新版本，没有更新时返回 null */
+export async function checkUpdate(): Promise<UpdateInfo | null> {
+  if (!isTauri()) return null;
+  return invoke<UpdateInfo | null>("cmd_check_update");
+}
+
+/** 下载并安装 checkUpdate 找到的版本，成功后应用会自动重启 */
+export async function installUpdate(onProgress: (percent: number) => void): Promise<void> {
+  const un = await listen<number>("update-progress", (e) => onProgress(e.payload));
+  try {
+    await invoke("cmd_install_update");
+  } finally {
+    un();
+  }
+}
+
+export async function openReleasesPage(): Promise<void> {
+  if (isTauri()) await invoke("cmd_open_releases_page");
 }
 
 export async function setHudMode(enabled: boolean): Promise<void> {
