@@ -1,10 +1,13 @@
 name: Release Desktop
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号（如 0.3.0）"
+        description: "版本号（如 0.8.1）"
         required: true
         type: string
       force:
@@ -22,42 +25,77 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
-            args: "--target aarch64-apple-darwin --bundles app,dmg"
-          - platform: macos-13
-            args: "--target x86_64-apple-darwin --bundles app,dmg"
-          - platform: windows-latest
-            args: "--bundles nsis"
-          - platform: ubuntu-22.04
+          - name: macOS Apple Silicon (arm64)
+            platform: macos-latest
+            rust_target: aarch64-apple-darwin
+            args: "--target aarch64-apple-darwin --bundles dmg"
+          - name: macOS Intel (x64)
+            platform: macos-latest
+            rust_target: x86_64-apple-darwin
+            args: "--target x86_64-apple-darwin --bundles dmg"
+          - name: Windows (x64)
+            platform: windows-latest
+            rust_target: ""
+            args: "--bundles nsis,msi"
+          - name: Linux (x64)
+            platform: ubuntu-22.04
+            rust_target: ""
             args: "--bundles appimage,deb"
+    name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin' || matrix.platform == 'macos-13' && 'x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.rust_target }}
+
       - name: Install Linux webkit deps
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
       - run: npm ci
       - run: npm run build
+
       - name: Run Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: v${{ inputs.version }}
-          releaseName: "Interview Copilot v${{ inputs.version }}"
-          releaseBody: "M&J Group 跨平台桌面端发行版（强制升级：${{ inputs.force }}）"
-          releaseDraft: true
+          tagName: ${{ steps.meta.outputs.tag }}
+          releaseName: "Interview Copilot ${{ steps.meta.outputs.tag }}"
+          releaseBody: |
+            ## Interview Copilot ${{ steps.meta.outputs.tag }}（M&J Group）
+
+            跨平台桌面端发行版，包含：
+            - **macOS (Apple Silicon / Intel)**：`.dmg`
+            - **Windows (x64)**：`.exe` (NSIS) / `.msi`
+            - **Linux (x64)**：`.AppImage` / `.deb`
+
+            详见仓库内 `docs/v0.1/PROGRESS.md` 更新记录。
+          releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
