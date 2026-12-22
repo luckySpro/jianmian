@@ -48,7 +48,11 @@ import {
   vpEnroll,
   vpList,
   vpRename,
+  checkUpdate,
+  installUpdate,
+  openReleasesPage,
 } from "./api";
+import { version as APP_VERSION } from "../package.json";
 import { listAudioInputDevices, PcmRecorder, recordVoiceprintSample } from "./audio";
 import type {
   AppConfig,
@@ -63,6 +67,7 @@ import type {
   ModelOption,
   Position,
   Rubric,
+  UpdateInfo,
   VoiceprintSummary,
 } from "./types";
 
@@ -89,6 +94,12 @@ let startingListen = false;
 /** 数据读取/保存异常，常驻显示直到恢复 */
 const storageError = ref("");
 const storageNotice = ref("");
+
+const updateInfo = ref<UpdateInfo | null>(null);
+const updateModalOpen = ref(false);
+const checkingUpdate = ref(false);
+const updateProgress = ref(-1); // -1 表示未在升级
+const updateError = ref("");
 const positionsLoaded = ref(false);
 const audioMode = ref<"single" | "dual">("single");
 const autoAnalyze = ref(true);
@@ -1743,6 +1754,35 @@ async function appendManualUtterance() {
   scrollTranscriptToBottom();
 }
 
+/** 启动时静默检查，失败不打扰；手动检查时给出结果 */
+async function runUpdateCheck(manual: boolean) {
+  if (checkingUpdate.value || updateProgress.value >= 0) return;
+  checkingUpdate.value = true;
+  try {
+    updateInfo.value = await checkUpdate();
+    updateError.value = "";
+    if (updateInfo.value) updateModalOpen.value = true;
+    else if (manual) showToast(`当前 v${APP_VERSION} 已是最新版本`);
+  } catch (e) {
+    if (manual) showToast(String(e));
+  } finally {
+    checkingUpdate.value = false;
+  }
+}
+
+async function runUpdateInstall() {
+  updateError.value = "";
+  updateProgress.value = 0;
+  try {
+    await installUpdate((p) => {
+      updateProgress.value = p;
+    });
+  } catch (e) {
+    updateError.value = String(e);
+    updateProgress.value = -1;
+  }
+}
+
 async function copyReport() {
   if (!currentCand.value?.final_report) return;
   await navigator.clipboard?.writeText(currentCand.value.final_report).catch(() => {});
@@ -1775,6 +1815,7 @@ onMounted(async () => {
   cliTools.value = clis;
   voiceprints.value = vps;
   audioDevices.value = devs;
+  void runUpdateCheck(false);
 
   unlisteners = await subscribeAsrEvents({
     onPartial: (p) => {
@@ -1994,7 +2035,8 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.8.8</span>
+        <button v-if="updateInfo" class="btn-tiny" :title="`当前 v${APP_VERSION}`" @click="updateModalOpen = true">升级 v{{ updateInfo.version }}</button>
+        <span v-else class="brand-ver">v{{ APP_VERSION }}</span>
       </div>
 
       <div class="tree-head">
@@ -3015,7 +3057,10 @@ onBeforeUnmount(() => {
               <span><kbd>⌘ / Ctrl + Shift + H</kbd> 切换伴随浮窗</span>
               <span><kbd>⌘ / Ctrl + K</kbd> 搜索候选人</span>
             </div>
-            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.8</div>
+            <div style="margin-top:6px;display:flex;align-items:center;gap:10px;">
+              <span><b>产品版本：</b>Interview Copilot Desktop v{{ APP_VERSION }}</span>
+              <button class="btn-mini" :disabled="checkingUpdate" @click="runUpdateCheck(true)">{{ checkingUpdate ? "正在检查…" : "检查更新" }}</button>
+            </div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
@@ -3357,6 +3402,29 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <pre class="report-pre">{{ currentCand.final_report }}</pre>
+    </div>
+  </div>
+
+  <!-- 版本升级弹窗：收听中不弹出，避免打断面试 -->
+  <div v-if="updateInfo && !listening && (updateModalOpen || updateInfo.required)" class="modal-mask">
+    <div class="modal-box" style="max-width:520px;">
+      <div class="modal-head">
+        <b>{{ updateInfo.required ? "需要升级后继续使用" : "发现新版本" }} v{{ updateInfo.version }}</b>
+        <button v-if="!updateInfo.required && updateProgress < 0" class="btn-mini" @click="updateModalOpen = false">以后再说</button>
+      </div>
+      <div style="padding:18px;display:flex;flex-direction:column;gap:14px;">
+        <div class="muted-sm">当前版本 v{{ updateInfo.current }}。岗位、简历、录音和设置都会保留，安装后自动重启。</div>
+        <pre v-if="updateInfo.notes" class="report-pre" style="max-height:260px;overflow:auto;">{{ updateInfo.notes }}</pre>
+        <div v-if="updateProgress >= 0">
+          <div class="meter" style="height:8px;"><i :style="{ width: `${updateProgress}%` }"></i></div>
+          <div class="muted-xs" style="margin-top:6px;">{{ updateProgress >= 100 ? "正在安装，请稍候…" : `正在下载 ${updateProgress}%` }}</div>
+        </div>
+        <div v-if="updateError" style="color:var(--danger);font-size:12.5px;">{{ updateError }}</div>
+        <div v-if="updateProgress < 0" style="display:flex;gap:8px;justify-content:flex-end;">
+          <button class="btn-mini" @click="openReleasesPage().catch((e) => showToast(String(e)))">去网页下载</button>
+          <button class="btn-primary-sm" @click="runUpdateInstall">{{ updateError ? "重试" : "立即升级" }}</button>
+        </div>
+      </div>
     </div>
   </div>
 

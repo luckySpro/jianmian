@@ -222,6 +222,14 @@ export interface ParsedResumeMeta {
   scores?: FiveScores;
 }
 
+export interface UpdateInfo {
+  current: string;
+  version: string;
+  notes: string;
+  /** 低于最低可用版本，必须升级 */
+  required: boolean;
+}
+
 export interface VoiceprintSummary {
   id: string;
   label: string;

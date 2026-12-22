@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Interview Copilot",
-  "version": "0.8.8",
+  "version": "0.9.0",
   "identifier": "com.mjgroup.interview-copilot",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -35,6 +35,22 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "createUpdaterArtifacts": true,
+    "macOS": {
+      "signingIdentity": "-",
+      "hardenedRuntime": false
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNCOTZFMUNGODVDMTRENDgKUldSSVRjR0Z6K0dXT3pZSzdJTlNjZ1BUZWtubG5VSGx5UCtDMDA0Z3hRSlg5U29jNEJVVStlM0gK",
+      "endpoints": [
+        "https://github.com/luckySpro/jianmian/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

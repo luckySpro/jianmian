@@ -27,7 +27,16 @@ cd src-tauri && cargo test --offline && cargo clippy --all-targets -- -D warning
 cd .. && npm run tauri -- build --bundles app,dmg
 ```
 
-## 强制升级与发布
-- 仓库内置 `update.rs`（semver 比较与 `minimum > version` 拒绝强制保护）。
-- `.github/workflows/release.yml` 支持 macOS ARM64/Intel、Windows x64、Linux x64 构建，可通过 `workflow_dispatch` 勾选 `force` 将本次版本写入 `policy.json` 的 `minimum`。
-- 未配置 `TAURI_SIGNING_PRIVATE_KEY` secret 时仍会正常产出安装包，但不会启用自动更新验签能力。
+## macOS 首次打开
+安装包没有 Apple 开发者证书，只有本地签名，首次打开会被系统拦截一次：
+
+1. 把应用拖进「应用程序」文件夹，双击打开，在提示框里点「完成」。
+2. 打开「系统设置 → 隐私与安全性」，在底部找到 Interview Copilot，点「仍要打开」。
+
+也可以在终端执行 `xattr -dr com.apple.quarantine "/Applications/Interview Copilot.app"`。之后在应用内升级不需要重复这一步，但 macOS 可能会重新询问麦克风权限。
+
+## 版本升级与发布
+- 应用启动时检查 GitHub Releases 的 `latest.json`，也可在「全局设置 → 外观与快捷键」手动检查。下载的安装包用内置公钥验签，不符则拒绝安装。收听中不会弹出升级提示。Linux 仅 AppImage 保证支持应用内升级。
+- 发布前同步更新 `package.json`、`Cargo.toml`、`tauri.conf.json` 的版本号，并新增 `docs/release-notes/v<版本>.md`。
+- 在 Actions 手动运行 **Release Desktop**，或推送 `v*` 标签。流程先建草稿，四端都打包并检查通过后才公开。勾选 `force` 会把本版本设为最低可用版本；取消勾选 `publish` 则只打包检查。
+- 需要仓库 Secrets：`TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥丢失后，已安装的版本无法再应用内升级，请另行备份，切勿提交到仓库。

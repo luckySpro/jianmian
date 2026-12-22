@@ -23,7 +23,7 @@ use jj_client::{JjLibraryAskResult, JjLibrarySummary, JjMeInfo};
 use serde::Serialize;
 use std::fs;
 use tauri::{LogicalSize, Manager, Size, State};
-use update::{UpdatePolicy, UpdateState};
+use update::{PendingUpdate, UpdateInfo};
 use voiceprint::VoiceprintSummary;
 
 #[tauri::command]
@@ -123,19 +123,24 @@ fn cmd_open_file_in_os(file_path: String) -> Result<(), String> {
     if !p.is_file() {
         return Err("原始文件不存在或已被移动".to_string());
     }
+    open_in_os(&file_path)
+}
+
+/// 用系统默认程序打开文件或网址
+fn open_in_os(target: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(p).status();
+    let status = std::process::Command::new("open").arg(target).status();
     #[cfg(target_os = "windows")]
     let status = std::process::Command::new("cmd")
-        .args(["/C", "start", "", &file_path])
+        .args(["/C", "start", "", target])
         .status();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let status = std::process::Command::new("xdg-open").arg(p).status();
+    let status = std::process::Command::new("xdg-open").arg(target).status();
 
     match status {
         Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("系统打开文件失败（exit {:?}）", s.code())),
-        Err(e) => Err(format!("无法调用系统阅读器：{e}")),
+        Ok(s) => Err(format!("系统打开失败（exit {:?}）", s.code())),
+        Err(e) => Err(format!("无法调用系统默认程序：{e}")),
     }
 }
 
@@ -220,8 +225,30 @@ fn cmd_write_text_file(file_path: String, content: String) -> Result<(), String>
 }
 
 #[tauri::command]
-fn cmd_check_update_policy(policy: UpdatePolicy) -> UpdateState {
-    update::evaluate_update(env!("CARGO_PKG_VERSION"), &policy)
+async fn cmd_check_update(
+    app: tauri::AppHandle,
+    pending: State<'_, PendingUpdate>,
+) -> Result<Option<UpdateInfo>, String> {
+    update::check(&app, &pending).await
+}
+
+/// 下载安装更新并重启；收听中不允许，避免中断录音
+#[tauri::command]
+async fn cmd_install_update(
+    app: tauri::AppHandle,
+    pending: State<'_, PendingUpdate>,
+    asr: State<'_, AsrManager>,
+) -> Result<(), String> {
+    if asr.is_running().await {
+        return Err("正在收听，请先停止收听再升级".to_string());
+    }
+    update::install(&app, &pending).await?;
+    app.restart()
+}
+
+#[tauri::command]
+fn cmd_open_releases_page() -> Result<(), String> {
+    open_in_os("https://github.com/luckySpro/jianmian/releases/latest")
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -669,7 +696,9 @@ fn cmd_set_hud_mode(app: tauri::AppHandle, enabled: bool) -> Result<(), String> 
 pub fn run() {
     tauri::Builder::default()
         .manage(AsrManager::default())
+        .manage(PendingUpdate::default())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             cmd_detect_local_clis,
             cmd_list_models,
@@ -698,7 +727,9 @@ pub fn run() {
             cmd_export_markdown,
             cmd_export_leaderboard,
             cmd_write_text_file,
-            cmd_check_update_policy,
+            cmd_check_update,
+            cmd_install_update,
+            cmd_open_releases_page,
             cmd_jj_check_connection,
             cmd_jj_jd_parse,
             cmd_jj_jd_optimize,
