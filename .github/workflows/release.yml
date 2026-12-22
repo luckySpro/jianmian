@@ -36,7 +36,7 @@ jobs:
           - name: Windows (x64)
             platform: windows-latest
             rust_target: ""
-            args: "--bundles nsis,msi"
+            args: "--bundles nsis"
           - name: Linux (x64)
             platform: ubuntu-22.04
             rust_target: ""

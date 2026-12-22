@@ -94,6 +94,10 @@ const kbAnswer = ref<JjLibraryAskResult | null>(null);
 const vetoRulesText = ref("");
 const antiFraudText = ref("");
 const analysisMeta = ref("");
+const autoAnalyzeError = ref("");
+const cheatCollapsed = ref(false);
+const focusCollapsed = ref(false);
+const lastAnalyzeAt = ref(0);
 const asrStatusMsg = ref("");
 const testResult = ref("");
 const reportModalOpen = ref(false);
@@ -188,6 +192,8 @@ function selectCandidateNode(pos: Position, cand: Candidate) {
     }
   }
   selectedId.value = cand.id;
+  lastAnalyzedUttCount = cand.utterances.length;
+  autoAnalyzeError.value = "";
   activeTab.value = "cockpit";
 }
 
@@ -583,6 +589,8 @@ async function startListening() {
       elapsedSec.value += 1;
     }, 1000);
     const intervalMs = Math.max(8, config.value.auto_analyze_interval_sec) * 1000;
+    lastAnalyzeAt.value = 0;
+    autoAnalyzeError.value = "";
     autoTimer = window.setInterval(() => {
       if (
         autoAnalyze.value &&
@@ -590,8 +598,7 @@ async function startListening() {
         currentCand.value &&
         currentCand.value.utterances.length > lastAnalyzedUttCount
       ) {
-        lastAnalyzedUttCount = currentCand.value.utterances.length;
-        runLiveAnalysis(true);
+        void runLiveAnalysis(true);
       }
     }, intervalMs);
     showToast(
@@ -667,11 +674,15 @@ async function runLiveAnalysis(silent = false) {
       c.signals = [...res.signals, ...c.signals].slice(0, 16);
     }
     lastAnalyzedUttCount = c.utterances.length;
+    lastAnalyzeAt.value = Date.now();
+    autoAnalyzeError.value = "";
     analysisMeta.value = `${res.engine} · ${res.latency_ms}ms`;
     await persistAllPositions();
     if (!silent) showToast(`已刷新追问与评分（${res.latency_ms}ms）`);
   } catch (e) {
-    if (!silent) showToast(`分析失败：${String(e)}`);
+    const msg = String(e);
+    autoAnalyzeError.value = msg;
+    showToast(silent ? `自动实时分析失败：${msg}` : `分析失败：${msg}`);
   } finally {
     analyzing.value = false;
   }
@@ -1339,6 +1350,13 @@ onMounted(async () => {
       });
       await persistAllPositions();
       scrollTranscriptToBottom();
+      // 收到新实录时，若开启自动分析且距上次分析已满间隔（或本场首次），立即触发实时分析
+      if (listening.value && autoAnalyze.value && !analyzing.value && config.value) {
+        const minGapMs = Math.max(8, config.value.auto_analyze_interval_sec) * 1000;
+        if (lastAnalyzeAt.value === 0 || Date.now() - lastAnalyzeAt.value >= minGapMs) {
+          void runLiveAnalysis(true);
+        }
+      }
     },
     onStatus: (p) => {
       asrStatusMsg.value = p.message;
@@ -1439,7 +1457,7 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.8.1</span>
+        <span class="brand-ver">v0.8.2</span>
       </div>
 
       <div class="tree-head">
@@ -1611,127 +1629,188 @@ onBeforeUnmount(() => {
         </header>
 
         <div class="cockpit-grid">
-          <section ref="docPaneRef" class="doc-pane">
-            <!-- 速查手卡（上下结构：头部标题+操作行，正文铺满整行宽度） -->
-            <div class="cheat-strip">
-              <div class="cheat-head">
-                <div class="cheat-title">
-                  <span>简历速查手卡</span>
-                  <span class="tier-pill num">{{ currentCand.tier }}</span>
-                  <span v-if="analysisMeta" class="muted-xs num">上次分析：{{ analysisMeta }}</span>
+          <section class="doc-pane">
+            <!-- 上部可折叠卡片区（速查手卡 + 焦点追问） -->
+            <div class="doc-top-cards">
+              <!-- 速查手卡（支持一键折叠，把空间让给实时语音区） -->
+              <div class="cheat-strip" :class="{ collapsed: cheatCollapsed }">
+                <div class="cheat-head">
+                  <div class="cheat-title">
+                    <button class="collapse-btn" :title="cheatCollapsed ? '展开简历速查手卡' : '折叠简历速查手卡'" @click="cheatCollapsed = !cheatCollapsed">
+                      {{ cheatCollapsed ? "▸" : "▾" }}
+                    </button>
+                    <span>简历速查手卡</span>
+                    <span class="tier-pill num">{{ currentCand.tier }}</span>
+                    <span v-if="analysisMeta" class="muted-xs num">上次分析：{{ analysisMeta }}</span>
+                  </div>
+                  <div class="cheat-actions">
+                    <button class="btn-mini" @click="resumeModalOpen = true">查看简历</button>
+                    <button class="btn-mini" :disabled="uploadingAudio" @click="handleUploadAudio">
+                      {{ uploadingAudio ? "上传中…" : "上传录音" }}
+                    </button>
+                    <button class="btn-mini" @click="currentPos && openEditFor(currentPos, currentCand)">编辑</button>
+                    <button class="btn-mini" :disabled="parsingResume" @click="runParseResumeAi">
+                      {{ parsingResume ? "解析中…" : "AI 解析简历" }}
+                    </button>
+                    <button class="btn-mini" @click="deleteCurrentCandidate">删除</button>
+                  </div>
                 </div>
-                <div class="cheat-actions">
-                  <button class="btn-mini" @click="resumeModalOpen = true">查看简历</button>
-                  <button class="btn-mini" :disabled="uploadingAudio" @click="handleUploadAudio">
-                    {{ uploadingAudio ? "上传中…" : "上传录音" }}
-                  </button>
-                  <button class="btn-mini" @click="currentPos && openEditFor(currentPos, currentCand)">编辑</button>
-                  <button class="btn-mini" :disabled="parsingResume" @click="runParseResumeAi">
-                    {{ parsingResume ? "解析中…" : "AI 解析简历" }}
-                  </button>
-                  <button class="btn-mini" @click="deleteCurrentCandidate">删除</button>
-                </div>
+                <template v-if="!cheatCollapsed">
+                  <p class="cheat-summary">{{ currentCand.summary }}</p>
+                  <div v-if="currentCand.focus_points.length || (currentPos?.anti_fraud_buzzwords?.length)" class="cheat-focus-row">
+                    <span v-for="(fp, fi) in currentCand.focus_points" :key="fi" class="focus-chip">{{ fp }}</span>
+                    <span
+                      v-for="(bw, bi) in currentPos?.anti_fraud_buzzwords ?? []"
+                      :key="'bw-' + bi"
+                      class="focus-chip warn-chip"
+                      title="面试防雷包装词：听到时注意追问具体个人动作与数据"
+                    >防雷：{{ bw }}</span>
+                  </div>
+                </template>
               </div>
-              <p class="cheat-summary">{{ currentCand.summary }}</p>
-              <div v-if="currentCand.focus_points.length || (currentPos?.anti_fraud_buzzwords?.length)" class="cheat-focus-row">
-                <span v-for="(fp, fi) in currentCand.focus_points" :key="fi" class="focus-chip">{{ fp }}</span>
-                <span
-                  v-for="(bw, bi) in currentPos?.anti_fraud_buzzwords ?? []"
-                  :key="'bw-' + bi"
-                  class="focus-chip warn-chip"
-                  title="面试防雷包装词：听到时注意追问具体个人动作与数据"
-                >防雷：{{ bw }}</span>
+
+              <!-- 焦点追问（支持一键折叠，折叠时保留主问题单行预览） -->
+              <div v-if="activeQuestion" class="focus-card" :class="{ collapsed: focusCollapsed }">
+                <div class="focus-head" :style="{ marginBottom: focusCollapsed ? '0' : '8px' }">
+                  <span class="eyebrow" style="display:inline-flex;align-items:center;gap:6px;min-width:0;flex:1;">
+                    <button class="collapse-btn" :title="focusCollapsed ? '展开焦点追问' : '折叠焦点追问'" @click="focusCollapsed = !focusCollapsed">
+                      {{ focusCollapsed ? "▸" : "▾" }}
+                    </button>
+                    <span v-if="activeQuestion.kind === 'deep_dive'" class="q-kind-tag deep">顺着深挖</span>
+                    <span v-else-if="activeQuestion.kind === 'blindspot'" class="q-kind-tag blind">补盲 / 转场</span>
+                    <span style="flex-shrink:0;">{{ activeQuestion.category }}</span>
+                    <span v-if="focusCollapsed" class="truncate focus-collapsed-preview">「{{ activeQuestion.question }}」</span>
+                  </span>
+                  <div style="display:flex;align-items:center;gap:10px;flex-shrink:0;">
+                    <label class="auto-chk">
+                      <input v-model="autoAnalyze" type="checkbox" />
+                      自动 {{ config?.auto_analyze_interval_sec ?? 15 }}s
+                    </label>
+                    <button class="link-btn" @click="copyQuestionText(activeQuestion.question)">复制</button>
+                    <button class="link-btn" @click="markAsked">已问 · 下一条 →</button>
+                  </div>
+                </div>
+                <template v-if="!focusCollapsed">
+                  <div class="focus-q">「{{ activeQuestion.question }}」</div>
+                  <div class="muted-sm" style="margin-top: 6px;">测：{{ activeQuestion.why }}</div>
+                  <div v-if="activeQuestion.watch_for" class="watch-for-line">
+                    {{ activeQuestion.watch_for }}
+                  </div>
+
+                  <!-- 备选追问（刷新不覆盖当前正在念的题） -->
+                  <div v-if="backupQuestions.length" class="backup-strip">
+                    <span class="muted-xs" style="flex-shrink:0;">备选 ({{ backupQuestions.length }})：</span>
+                    <button
+                      v-for="(bq, bi) in backupQuestions.slice(0, 2)"
+                      :key="bi"
+                      class="backup-chip"
+                      :title="bq.question"
+                      @click="promoteBackupQuestion(bi)"
+                    >
+                      {{ bq.kind === "deep_dive" ? "[深挖] " : bq.kind === "blindspot" ? "[补盲] " : "" }}{{ bq.question }}
+                    </button>
+                  </div>
+
+                  <!-- 母题覆盖率微条 -->
+                  <div v-if="rubricCoverage.total > 0" class="rubric-bar">
+                    <button class="link-btn" style="color:var(--text-2);" @click="showRubricChecklist = !showRubricChecklist">
+                      岗位母题覆盖：{{ rubricCoverage.done }} / {{ rubricCoverage.total }} {{ showRubricChecklist ? "▴" : "▾" }}
+                    </button>
+                    <span class="muted-xs">已问记录 {{ currentCand.asked_questions?.length ?? 0 }} 条（防重复）</span>
+                  </div>
+                  <div v-if="showRubricChecklist && rubric" class="rubric-check-list">
+                    <div v-for="(rq, rIdx) in rubric.custom_questions" :key="rIdx" class="rubric-check-row">
+                      <label style="display:inline-flex;align-items:flex-start;gap:6px;cursor:pointer;flex:1;">
+                        <input
+                          type="checkbox"
+                          :checked="(currentCand.covered_rubric_questions ?? []).includes(rq)"
+                          @change="toggleRubricCovered(rq)"
+                        />
+                        <span :class="{ 'line-through': (currentCand.covered_rubric_questions ?? []).includes(rq) }">{{ rq }}</span>
+                      </label>
+                      <button class="btn-tiny" @click="useRubricQuestionNow(rq)">立即问</button>
+                    </div>
+                  </div>
+                </template>
               </div>
             </div>
 
-            <!-- 焦点追问（防跳题 + 深挖/补盲徽章 + 判别要点 + 母题覆盖进度） -->
-            <div v-if="activeQuestion" class="focus-card">
-              <div class="focus-head">
-                <span class="eyebrow" style="display:inline-flex;align-items:center;gap:6px;">
-                  <span v-if="activeQuestion.kind === 'deep_dive'" class="q-kind-tag deep">顺着深挖</span>
-                  <span v-else-if="activeQuestion.kind === 'blindspot'" class="q-kind-tag blind">补盲 / 转场</span>
-                  <span>{{ activeQuestion.category }}</span>
-                </span>
-                <div style="display:flex;align-items:center;gap:10px;">
-                  <label class="auto-chk">
-                    <input v-model="autoAnalyze" type="checkbox" />
-                    自动 {{ config?.auto_analyze_interval_sec ?? 15 }}s
-                  </label>
-                  <button class="link-btn" @click="copyQuestionText(activeQuestion.question)">复制</button>
-                  <button class="link-btn" @click="markAsked">已问 · 下一条 →</button>
+            <!-- 下部常驻：实时语音与对话实录面板（独立滚动，底部常驻实时字幕与自动分析状态） -->
+            <div class="live-stream-panel">
+              <div class="live-stream-head">
+                <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                  <span class="section-cap" style="margin:0;color:var(--text-1);">
+                    实时语音与对话实录 ({{ currentCand.utterances.length }})
+                  </span>
+                  <span v-if="asrStatusMsg" class="muted-xs truncate">· {{ asrStatusMsg }}</span>
                 </div>
-              </div>
-              <div class="focus-q">「{{ activeQuestion.question }}」</div>
-              <div class="muted-sm" style="margin-top: 6px;">测：{{ activeQuestion.why }}</div>
-              <div v-if="activeQuestion.watch_for" class="watch-for-line">
-                {{ activeQuestion.watch_for }}
-              </div>
-
-              <!-- 备选追问（刷新不覆盖当前正在念的题） -->
-              <div v-if="backupQuestions.length" class="backup-strip">
-                <span class="muted-xs" style="flex-shrink:0;">备选 ({{ backupQuestions.length }})：</span>
-                <button
-                  v-for="(bq, bi) in backupQuestions.slice(0, 2)"
-                  :key="bi"
-                  class="backup-chip"
-                  :title="bq.question"
-                  @click="promoteBackupQuestion(bi)"
-                >
-                  {{ bq.kind === "deep_dive" ? "[深挖] " : bq.kind === "blindspot" ? "[补盲] " : "" }}{{ bq.question }}
-                </button>
-              </div>
-
-              <!-- 母题覆盖率微条 -->
-              <div v-if="rubricCoverage.total > 0" class="rubric-bar">
-                <button class="link-btn" style="color:var(--text-2);" @click="showRubricChecklist = !showRubricChecklist">
-                  岗位母题覆盖：{{ rubricCoverage.done }} / {{ rubricCoverage.total }} {{ showRubricChecklist ? "▴" : "▾" }}
-                </button>
-                <span class="muted-xs">已问记录 {{ currentCand.asked_questions?.length ?? 0 }} 条（防重复）</span>
-              </div>
-              <div v-if="showRubricChecklist && rubric" class="rubric-check-list">
-                <div v-for="(rq, rIdx) in rubric.custom_questions" :key="rIdx" class="rubric-check-row">
-                  <label style="display:inline-flex;align-items:flex-start;gap:6px;cursor:pointer;flex:1;">
-                    <input
-                      type="checkbox"
-                      :checked="(currentCand.covered_rubric_questions ?? []).includes(rq)"
-                      @change="toggleRubricCovered(rq)"
-                    />
-                    <span :class="{ 'line-through': (currentCand.covered_rubric_questions ?? []).includes(rq) }">{{ rq }}</span>
-                  </label>
-                  <button class="btn-tiny" @click="useRubricQuestionNow(rq)">立即问</button>
-                </div>
-              </div>
-            </div>
-
-            <!-- 实时对话实录 -->
-            <div class="doc-section">
-              <div class="section-head">
-                <span class="section-cap" style="margin:0;">
-                  实时对话实录（点击角色可纠错）
-                  <span v-if="asrStatusMsg" class="muted-xs" style="margin-left:8px;">· {{ asrStatusMsg }}</span>
-                </span>
-                <div style="display:flex;gap:6px;">
+                <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                  <span
+                    class="auto-state-pill"
+                    :class="{ running: analyzing, err: !!autoAnalyzeError, ok: listening && autoAnalyze && !autoAnalyzeError && !analyzing }"
+                    :title="autoAnalyzeError || (analyzing ? '正在调用 AI 刷新追问与评分' : '实时自动分析状态')"
+                    @click="runLiveAnalysis(false)"
+                  >
+                    <i class="status-dot" :class="{ on: analyzing || (listening && autoAnalyze && !autoAnalyzeError) }"></i>
+                    <span>
+                      {{ analyzing ? "实时分析中…" : autoAnalyzeError ? "分析异常 · 点此重试" : (listening && autoAnalyze ? "自动分析运行中" : "自动分析待机") }}
+                    </span>
+                  </span>
                   <button class="btn-mini" @click="swapAllRoles">角色全互换</button>
                   <button class="btn-mini" @click="clearCurrentUtterances">清空</button>
                 </div>
               </div>
 
-              <div v-if="partialText" class="partial-bar">
-                正在识别：{{ partialText }}
+              <div ref="docPaneRef" class="transcript-scroll">
+                <div v-if="!currentCand.utterances.length && !partialText" class="transcript-empty">
+                  <template v-if="listening">
+                    已开启收听，正在等待人声说话…（识别到的每句话会实时显示在这里，并自动触发 AI 追问与评分）
+                  </template>
+                  <template v-else>
+                    点击右上角「开始收听」启动实时语音转写与自动分析，或在下方手动输入一条对话记录。
+                  </template>
+                </div>
+
+                <div v-for="u in currentCand.utterances" :key="u.id" class="talk-row">
+                  <div class="talk-role" :class="{ cand: u.role !== 'interviewer' }" @click="toggleRole(u.id)">
+                    {{ u.role === "interviewer" ? "面试官" : currentCand.name }}
+                  </div>
+                  <div class="talk-text">
+                    {{ u.text }}
+                    <span v-if="u.audio_note" class="audio-tag">{{ u.audio_note }}</span>
+                    <span class="talk-ts num">{{ u.ts }}</span>
+                  </div>
+                </div>
               </div>
 
-              <div v-for="u in currentCand.utterances" :key="u.id" class="talk-row">
-                <div class="talk-role" :class="{ cand: u.role !== 'interviewer' }" @click="toggleRole(u.id)">
-                  {{ u.role === "interviewer" ? "面试官" : currentCand.name }}
+              <!-- 底部常驻实时语音字幕与电平条（永不滚出视野） -->
+              <div class="live-caption-dock" :class="{ active: listening, hasText: !!partialText }">
+                <div class="caption-left">
+                  <span class="live-dot" :class="{ pulse: listening }"></span>
+                  <span class="caption-tag">{{ listening ? (audioMode === "dual" ? "双轨收听中" : "单麦收听中") : "未收听" }}</span>
+                  <div class="meter" title="实时麦克风拾音电平">
+                    <i :style="{ width: `${listening ? Math.max(4, audioLevel) : 0}%` }"></i>
+                  </div>
                 </div>
-                <div class="talk-text">
-                  {{ u.text }}
-                  <span v-if="u.audio_note" class="audio-tag">{{ u.audio_note }}</span>
-                  <span class="talk-ts num">{{ u.ts }}</span>
+                <div class="caption-text">
+                  <template v-if="partialText">
+                    <b>正在识别：</b>{{ partialText }}
+                  </template>
+                  <template v-else-if="listening">
+                    <span class="muted-xs">正在实时收音，等待说话…（若电平条不动请点顶部「设备」切换麦克风）</span>
+                  </template>
+                  <template v-else>
+                    <span class="muted-xs">点击顶部「开始收听」后，这里将实时滚动显示当前语音识别内容</span>
+                  </template>
                 </div>
               </div>
 
-              <div class="quick-input">
+              <div v-if="autoAnalyzeError" class="auto-err-bar">
+                <span class="truncate">自动分析失败：{{ autoAnalyzeError }}</span>
+                <button class="btn-tiny" @click="runLiveAnalysis(false)">立即重试</button>
+              </div>
+
+              <div class="quick-input" style="margin:0;padding:8px 12px;border-top:1px solid var(--border);">
                 <input
                   v-model="newNoteText"
                   placeholder="也可手动补充一条对话记录，回车写入（再点「立即追问」即可分析）…"
@@ -2308,7 +2387,7 @@ onBeforeUnmount(() => {
               <span><kbd>⌘ / Ctrl + Shift + H</kbd> 切换伴随浮窗</span>
               <span><kbd>⌘ / Ctrl + K</kbd> 搜索候选人</span>
             </div>
-            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.1</div>
+            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.2</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
@@ -2592,7 +2671,67 @@ onBeforeUnmount(() => {
 .live-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 
 .cockpit-grid { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 292px; min-height: 0; }
-.doc-pane { padding: 20px 26px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; }
+.doc-pane {
+  padding: 14px 22px; overflow: hidden; display: flex; flex-direction: column; gap: 12px; min-height: 0;
+}
+.doc-top-cards {
+  flex-shrink: 0; max-height: 54%; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
+}
+.cheat-strip.collapsed { padding: 9px 14px; gap: 0; }
+.focus-card.collapsed { padding: 10px 14px; }
+.collapse-btn {
+  width: 20px; height: 20px; border-radius: 5px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--text-2); font-size: 11px; line-height: 1;
+  display: inline-grid; place-items: center; cursor: pointer; flex-shrink: 0;
+}
+.collapse-btn:hover { border-color: var(--brand); color: var(--brand); }
+.focus-collapsed-preview {
+  color: var(--text-1); font-weight: 500; font-size: 12.5px; margin-left: 4px;
+}
+.live-stream-panel {
+  flex: 1; min-height: 200px; display: flex; flex-direction: column;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+}
+.live-stream-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 14px; border-bottom: 1px solid var(--border); background: var(--surface-2); flex-shrink: 0;
+}
+.transcript-scroll {
+  flex: 1; overflow-y: auto; padding: 14px 16px; min-height: 0;
+}
+.transcript-empty {
+  padding: 26px 14px; text-align: center; font-size: 12.5px; color: var(--text-3); line-height: 1.7;
+}
+.live-caption-dock {
+  display: flex; align-items: center; gap: 12px; padding: 9px 14px;
+  border-top: 1px solid var(--border); background: var(--surface-2); flex-shrink: 0;
+}
+.live-caption-dock.active { border-top-color: color-mix(in srgb, var(--live) 45%, var(--border)); }
+.live-caption-dock.hasText { background: var(--brand-soft); }
+.caption-left {
+  display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; color: var(--text-3); font-size: 11.5px; font-weight: 600;
+}
+.live-caption-dock.active .caption-left { color: var(--live); }
+.caption-tag { white-space: nowrap; }
+.caption-text {
+  flex: 1; min-width: 0; font-size: 13px; color: var(--text-1); line-height: 1.5; overflow-wrap: anywhere;
+}
+.live-caption-dock.hasText .caption-text { color: var(--brand); font-weight: 500; }
+.auto-state-pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text-3);
+  font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.auto-state-pill.ok { border-color: color-mix(in srgb, var(--live) 45%, var(--border)); color: var(--live); }
+.auto-state-pill.running { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); }
+.auto-state-pill.err { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+.auto-err-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 6px 14px; background: var(--danger-soft); color: var(--danger); font-size: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--danger) 30%, var(--border)); flex-shrink: 0;
+}
+@keyframes livePulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.live-dot.pulse { animation: livePulse 1.3s ease-in-out infinite; }
 .cheat-strip {
   display: flex; flex-direction: column; gap: 10px;
   background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
