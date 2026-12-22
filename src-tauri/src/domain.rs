@@ -356,11 +356,11 @@ pub fn save_candidates(list: &[Candidate]) -> Result<(), String> {
     atomic_write_json(&candidates_path()?, &list)
 }
 
-/// 从本地 PDF 文件导入候选人（优先调用 pdftotext 提取文本层）
+/// 从本地简历文件（PDF / Word / Markdown）导入候选人
 pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
     let path = Path::new(file_path);
     if !path.is_file() {
-        return Err("所选 PDF 文件不存在".to_string());
+        return Err("所选简历文件不存在".to_string());
     }
     let stem = path
         .file_stem()
@@ -368,16 +368,7 @@ pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
         .unwrap_or("新候选人")
         .to_string();
 
-    let extracted = if let Some(bin) = find_binary("pdftotext") {
-        Command::new(bin)
-            .args(["-layout", file_path, "-"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let extracted = crate::doc_text::extract_resume_text(file_path)?;
 
     let cand = Candidate {
         id: format!("c-{}", &Uuid::new_v4().to_string()[..8]),
@@ -491,7 +482,7 @@ pub fn create_candidate(
         },
         tier: "待评估".to_string(),
         role_tag: "待面试评估".to_string(),
-        summary: "手动新建候选人，尚未上传简历 PDF。".to_string(),
+        summary: "手动新建候选人，尚未上传简历。".to_string(),
         verdict: "待面试".to_string(),
         focus_points: vec!["核查核心项目真实职责".to_string(), "考察 AI 工具使用深度".to_string()],
         scores: FiveScores::default(),
@@ -525,30 +516,13 @@ pub fn create_candidate(
     Ok(cand)
 }
 
-/// 读取本地 JD 文本或 PDF 文件内容
+/// 读取本地岗位文件（TXT / MD / JSON / PDF / Word）的文本内容
 pub fn read_jd_file(file_path: &str) -> Result<String, String> {
     let path = Path::new(file_path);
     if !path.is_file() {
         return Err("所选岗位文件不存在".to_string());
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    if ext == "pdf" {
-        if let Some(bin) = find_binary("pdftotext") {
-            let out = Command::new(bin)
-                .args(["-layout", file_path, "-"])
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
-            return Ok(out);
-        }
-        return Ok(String::new());
-    }
-    std::fs::read_to_string(path).map_err(|e| format!("读取岗位文件失败: {e}"))
+    crate::doc_text::extract_text(path)
 }
 
 /// 导出全部候选人横向对比汇总 Markdown
@@ -702,7 +676,7 @@ pub fn create_candidate_in_position(
         },
         tier: "待评估".to_string(),
         role_tag: "待面试评估".to_string(),
-        summary: "手动新建候选人，尚未上传简历 PDF。".to_string(),
+        summary: "手动新建候选人，尚未上传简历。".to_string(),
         verdict: "待面试".to_string(),
         focus_points: vec![
             "核查核心项目真实职责".to_string(),
@@ -750,7 +724,7 @@ pub fn import_resume_pdf_to_position(
 ) -> Result<Candidate, String> {
     let path = Path::new(file_path);
     if !path.is_file() {
-        return Err("所选 PDF 文件不存在".to_string());
+        return Err("所选简历文件不存在".to_string());
     }
     let stem = path
         .file_stem()
@@ -758,16 +732,7 @@ pub fn import_resume_pdf_to_position(
         .unwrap_or("新候选人")
         .to_string();
 
-    let extracted = if let Some(bin) = find_binary("pdftotext") {
-        Command::new(bin)
-            .args(["-layout", file_path, "-"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let extracted = crate::doc_text::extract_resume_text(file_path)?;
 
     let cand = Candidate {
         id: format!("c-{}", &Uuid::new_v4().to_string()[..8]),
@@ -828,7 +793,7 @@ pub fn import_resume_pdf_to_position(
     Ok(cand)
 }
 
-/// 为已有候选人补传或替换 PDF 简历并重新提取文本层
+/// 为已有候选人补传或替换简历文件并重新提取正文
 pub fn replace_candidate_pdf(
     position_id: &str,
     candidate_id: &str,
@@ -836,18 +801,9 @@ pub fn replace_candidate_pdf(
 ) -> Result<Candidate, String> {
     let path = Path::new(file_path);
     if !path.is_file() {
-        return Err("所选 PDF 文件不存在".to_string());
+        return Err("所选简历文件不存在".to_string());
     }
-    let extracted = if let Some(bin) = find_binary("pdftotext") {
-        Command::new(bin)
-            .args(["-layout", file_path, "-"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let extracted = crate::doc_text::extract_resume_text(file_path)?;
 
     let mut list = load_positions()?;
     let pos = list
@@ -868,21 +824,40 @@ pub fn replace_candidate_pdf(
     Ok(updated)
 }
 
-/// 批量导入多份 PDF 简历到指定岗位
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportBatchResult {
+    pub added: Vec<Candidate>,
+    /// 未能导入的文件及原因，形如「文件名：原因」
+    pub failed: Vec<String>,
+}
+
+/// 批量导入多份简历到指定岗位；单个文件失败不影响其他文件
 pub fn import_resumes_batch(
     position_id: &str,
     file_paths: &[String],
-) -> Result<Vec<Candidate>, String> {
+) -> Result<ImportBatchResult, String> {
     let mut added = Vec::new();
+    let mut failed = Vec::new();
     for fp in file_paths {
-        if let Ok(c) = import_resume_pdf_to_position(position_id, fp) {
-            added.push(c);
+        match import_resume_pdf_to_position(position_id, fp) {
+            Ok(c) => added.push(c),
+            Err(e) => {
+                let name = Path::new(fp)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| fp.clone());
+                failed.push(format!("{name}：{e}"));
+            }
         }
     }
     if added.is_empty() {
-        return Err("未能导入任何有效 PDF 文件".to_string());
+        return Err(if failed.is_empty() {
+            "未选择任何简历文件".to_string()
+        } else {
+            failed.join("；")
+        });
     }
-    Ok(added)
+    Ok(ImportBatchResult { added, failed })
 }
 
 /// 为指定候选人上传外部面试录音（支持 mp3/m4a/wav/aac/ogg/flac/mp4 等），自动用 ffmpeg 转码 24kbps MP3 归档

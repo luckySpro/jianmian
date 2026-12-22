@@ -31,6 +31,7 @@ import {
   parseResumeAi,
   pickAndImportAudioForCandidate,
   pickAndImportResumesToPosition,
+  isResumeFile,
   pickAndReplaceCandidatePdf,
   pickJdFile,
   resetConfig,
@@ -358,7 +359,7 @@ async function saveEditCandidate() {
 
 async function handleOpenOriginalPdf() {
   if (!currentCand.value?.resume_pdf) {
-    showToast("该候选人未关联原始 PDF 文件，可点击「替换/补传 PDF」上传");
+    showToast("该候选人未关联简历原件，可点击「替换/补传简历」上传");
     return;
   }
   try {
@@ -378,10 +379,10 @@ async function handleReplacePdf() {
       cand.resume_pdf = updated.resume_pdf;
       cand.resume_text = updated.resume_text;
       await persistAllPositions();
-      showToast("已替换简历 PDF 并重新提取文本");
+      showToast("已替换简历并重新提取文本");
     }
   } catch (e) {
-    showToast(`替换 PDF 失败：${String(e)}`);
+    showToast(`替换简历失败：${String(e)}`);
   }
 }
 
@@ -526,11 +527,11 @@ const elapsedLabel = computed(() => {
   return `${m}:${s}`;
 });
 
-function showToast(msg: string) {
+function showToast(msg: string, ms = 3400) {
   toast.value = msg;
   setTimeout(() => {
     if (toast.value === msg) toast.value = "";
-  }, 3400);
+  }, ms);
 }
 
 function formatDimScore(score: number): string {
@@ -1537,15 +1538,19 @@ async function persistScoreEdit() {
   await persistAllPositions();
 }
 
-async function importPdfPathsIntoPosition(pos: Position, filePaths: string[]) {
-  const addedList = await importResumesFromPaths(pos.id, filePaths);
+function importFailedNote(failed: string[]) {
+  return failed.length ? `另有 ${failed.length} 份未导入：${failed.join("；")}` : "";
+}
+
+async function importResumePathsIntoPosition(pos: Position, filePaths: string[]) {
+  const { added: addedList, failed } = await importResumesFromPaths(pos.id, filePaths);
   if (!addedList.length) return;
   pos.expanded = true;
   for (const added of addedList) {
     pos.candidates.unshift(added);
   }
   selectCandidateNode(pos, addedList[0]);
-  showToast(`已导入 ${addedList.length} 份简历到「${pos.title}」，正在后台逐份 AI 解析…`);
+  showToast(`已导入 ${addedList.length} 份简历到「${pos.title}」，正在后台逐份 AI 解析…${importFailedNote(failed)}`, failed.length ? 12000 : undefined);
   void (async () => {
     for (const item of addedList) {
       const liveCand = pos.candidates.find((c) => c.id === item.id);
@@ -1590,23 +1595,23 @@ async function handleNativeDrop(paths: string[], x: number, y: number) {
   dragHoverPosId.value = "";
   if (!paths.length) return;
 
-  // 导入 PDF 会切换选中项，先记住拖放时的录音归属
+  // 导入简历会切换选中项，先记住拖放时的录音归属
   const audioPos = currentPos.value;
   const audioCand = currentCand.value;
 
-  const pdfs = paths.filter((p) => p.toLowerCase().endsWith(".pdf"));
+  const resumes = paths.filter(isResumeFile);
   const audios = paths.filter((p) =>
     /\.(mp3|m4a|wav|aac|ogg|flac|mp4|webm)$/i.test(p)
   );
 
-  if (pdfs.length) {
+  if (resumes.length) {
     const targetPos =
       positions.value.find((p) => p.id === hitPosId) ?? currentPos.value;
     if (targetPos) {
       try {
-        await importPdfPathsIntoPosition(targetPos, pdfs);
+        await importResumePathsIntoPosition(targetPos, resumes);
       } catch (e) {
-        showToast(`拖入 PDF 导入失败：${String(e)}`);
+        showToast(`拖入简历导入失败：${String(e)}`);
       }
     }
   }
@@ -1627,8 +1632,8 @@ async function handleNativeDrop(paths: string[], x: number, y: number) {
     } finally {
       uploadingAudio.value = false;
     }
-  } else if (!pdfs.length && !audios.length) {
-    showToast("请拖入 PDF 简历或音频文件（mp3 / m4a / wav）");
+  } else if (!resumes.length && !audios.length) {
+    showToast("请拖入简历（PDF / Word / Markdown）或音频文件（mp3 / m4a / wav）");
   }
 }
 
@@ -1636,14 +1641,14 @@ async function handleImportPdf(targetPos?: Position) {
   const pos = targetPos ?? currentPos.value;
   if (!pos) return;
   try {
-    const addedList = await pickAndImportResumesToPosition(pos.id);
+    const { added: addedList, failed } = await pickAndImportResumesToPosition(pos.id);
     if (addedList.length) {
       pos.expanded = true;
       for (const added of addedList) {
         pos.candidates.unshift(added);
       }
       selectCandidateNode(pos, addedList[0]);
-      showToast(`已导入 ${addedList.length} 份简历，正在后台逐份 AI 解析…`);
+      showToast(`已导入 ${addedList.length} 份简历，正在后台逐份 AI 解析…${importFailedNote(failed)}`, failed.length ? 12000 : undefined);
       // 后台顺序解析每一份上传的简历，左侧树实时显示「解析中…」状态
       void (async () => {
         for (const item of addedList) {
@@ -2021,7 +2026,7 @@ onBeforeUnmount(() => {
             <span class="truncate tree-pos-title" :title="pos.title">{{ pos.title }}</span>
             <span v-if="pos.jj_profile_json" class="v2-badge" title="已绑定 jj-core v2 岗位画像">v2</span>
             <span class="tree-pos-actions">
-              <button class="tree-icon" title="批量上传 PDF 简历到此岗位" @click.stop="handleImportPdf(pos)">+</button>
+              <button class="tree-icon" title="批量上传简历到此岗位（PDF / Word / Markdown）" @click.stop="handleImportPdf(pos)">+</button>
               <button class="tree-icon" title="编辑此岗位标准 Rubric / JD" @click.stop="selectPosition(pos, true)">标准</button>
               <button v-if="positions.length > 1" class="tree-icon danger" title="删除此岗位" @click.stop="deletePositionNode(pos)">×</button>
             </span>
@@ -2029,7 +2034,7 @@ onBeforeUnmount(() => {
 
           <div v-if="pos.expanded" class="tree-children">
             <div v-if="!filteredForPos(pos).length" class="tree-empty">
-              可将 PDF 简历直接拖入此岗位
+              可将 PDF / Word / Markdown 简历直接拖入此岗位
             </div>
             <div
               v-for="c in filteredForPos(pos)"
@@ -2516,9 +2521,9 @@ onBeforeUnmount(() => {
       <!-- 视图 1 空态：当前岗位尚未上传简历 -->
       <section v-else-if="activeTab === 'cockpit' && !currentCand && currentPos" class="page-pad">
         <h2 class="page-h2">{{ currentPos.title }}</h2>
-        <p class="muted-sm" style="margin-bottom:18px;">该岗位下还没有上传简历，你可以直接将 PDF 简历文件拖入窗口，或点击下方按钮。</p>
+        <p class="muted-sm" style="margin-bottom:18px;">该岗位下还没有上传简历，你可以直接将简历文件（PDF / Word / Markdown）拖入窗口，或点击下方按钮。</p>
         <div style="display:flex;gap:10px;">
-          <button class="btn-primary-sm" @click="handleImportPdf(currentPos)">+ 上传 PDF 简历到此岗位</button>
+          <button class="btn-primary-sm" @click="handleImportPdf(currentPos)">+ 上传简历到此岗位</button>
           <button class="btn-mini" @click="newCandModalOpen = true">+ 新建空白候选人</button>
           <button class="btn-mini" @click="activeTab = 'rubric'">编辑岗位标准 / 粘贴 JD</button>
         </div>
@@ -2601,7 +2606,7 @@ onBeforeUnmount(() => {
           <div class="page-head-row">
             <div>
               <h2 class="page-h2">{{ currentPos.title }}</h2>
-              <p class="muted-sm">支持粘贴 JD 或导入岗位文件（TXT/MD/PDF/JSON），AI 自动拆解并绑定到此岗位。</p>
+              <p class="muted-sm">支持粘贴 JD 或导入岗位文件（TXT/MD/Word/PDF/JSON），AI 自动拆解并绑定到此岗位。</p>
             </div>
             <div style="display:flex;gap:8px;">
               <button class="btn-mini" @click="handleImportPdf(currentPos)">+ 上传简历到此岗位</button>
@@ -2613,7 +2618,7 @@ onBeforeUnmount(() => {
             <div class="section-head" style="margin:0;">
               <span style="font-size:13px;font-weight:600;">从岗位需求（JD）快速生成</span>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button class="btn-mini" @click="handlePickJdFile">导入 JD 文件 (.txt/.md/.pdf)</button>
+                <button class="btn-mini" @click="handlePickJdFile">导入 JD 文件 (.txt/.md/.doc/.docx/.pdf)</button>
                 <button v-if="config?.jj_enabled" class="btn-mini" :disabled="optimizingJd" @click="handleJjOptimizeJd">
                   {{ optimizingJd ? "优化中…" : "jj-core 优化 JD" }}
                 </button>
@@ -3019,14 +3024,14 @@ onBeforeUnmount(() => {
     </div>
   </div>
 
-  <!-- 完整简历查看 / 编辑 / 打开原 PDF 弹窗 -->
+  <!-- 完整简历查看 / 编辑 / 打开原件弹窗 -->
   <div v-if="resumeModalOpen && currentCand" class="modal-mask" @click.self="resumeModalOpen = false">
     <div class="modal-box">
       <div class="modal-head">
         <b>简历详情 · {{ currentCand.name }}（{{ currentCand.tier }}）</b>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button v-if="currentCand.resume_pdf" class="btn-primary-sm" @click="handleOpenOriginalPdf">打开原 PDF</button>
-          <button class="btn-mini" @click="handleReplacePdf">{{ currentCand.resume_pdf ? "替换 PDF" : "补传 PDF" }}</button>
+          <button v-if="currentCand.resume_pdf" class="btn-primary-sm" @click="handleOpenOriginalPdf">打开原件</button>
+          <button class="btn-mini" @click="handleReplacePdf">{{ currentCand.resume_pdf ? "替换简历" : "补传简历" }}</button>
           <button class="btn-mini" :disabled="parsingResume" @click="runParseResumeAi">{{ parsingResume ? "解析中…" : "AI 重解析" }}</button>
           <button class="btn-mini" @click="saveResumeTextEdit">保存正文</button>
           <button class="btn-mini" @click="resumeModalOpen = false">关闭</button>
@@ -3039,7 +3044,7 @@ onBeforeUnmount(() => {
       <textarea
         v-model="currentCand.resume_text"
         class="resume-editor"
-        placeholder="尚未提取到简历正文，可点击上方「补传 PDF」或「AI 重解析」，也可直接粘贴简历文本…"
+        placeholder="尚未提取到简历正文，可点击上方「补传简历」或「AI 重解析」，也可直接粘贴简历文本…"
       ></textarea>
     </div>
   </div>
@@ -3358,10 +3363,10 @@ onBeforeUnmount(() => {
   <!-- 拖放文件全局提示浮条 -->
   <div v-if="dragOverWindow" class="drop-banner">
     <template v-if="dragHoverPosId">
-      松开鼠标将 PDF 简历导入岗位：<b>{{ positions.find((p) => p.id === dragHoverPosId)?.title }}</b>
+      松开鼠标将简历导入岗位：<b>{{ positions.find((p) => p.id === dragHoverPosId)?.title }}</b>
     </template>
     <template v-else>
-      松开鼠标：PDF 将导入当前岗位（<b>{{ currentPos?.title }}</b>），音频文件将关联当前候选人（<b>{{ currentCand?.name ?? "未选" }}</b>）
+      松开鼠标：简历将导入当前岗位（<b>{{ currentPos?.title }}</b>），音频文件将关联当前候选人（<b>{{ currentCand?.name ?? "未选" }}</b>）
     </template>
   </div>
 

@@ -1,6 +1,7 @@
 mod asr;
 mod cli_detect;
 mod config;
+mod doc_text;
 mod domain;
 mod engine;
 mod export;
@@ -94,7 +95,7 @@ fn cmd_import_resume_pdf_to_position(
 fn cmd_import_resumes_batch(
     position_id: String,
     file_paths: Vec<String>,
-) -> Result<Vec<Candidate>, String> {
+) -> Result<domain::ImportBatchResult, String> {
     domain::import_resumes_batch(&position_id, &file_paths)
 }
 

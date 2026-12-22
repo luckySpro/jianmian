@@ -657,14 +657,16 @@ pub async fn analyze_live(
     })
 }
 
-/// 结合 Rubric 调用 AI 解析 PDF 简历（支持扫描件经 agy read_file 视觉识别）
+/// 结合 Rubric 调用 AI 解析简历（支持 PDF 扫描件经 agy read_file 视觉识别）
 pub async fn parse_resume_ai(
     cfg: &AppConfig,
     cand: &Candidate,
     rubric: &Rubric,
 ) -> Result<ParsedResumeMeta, String> {
-    let is_scanned = cand.resume_text.trim().chars().count() < 120;
     let pdf_path = Path::new(&cand.resume_pdf);
+    // 只有 PDF 才可能是扫描件；Word / Markdown 正文再短也直接走文本解析
+    let is_scanned = crate::doc_text::file_ext(pdf_path) == "pdf"
+        && cand.resume_text.trim().chars().count() < 120;
     let rubric_txt = render_rubric(rubric);
 
     let (prompt, add_dir) = if is_scanned && cfg.analyzer_backend == "agy" && pdf_path.is_file() {
