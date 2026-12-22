@@ -37,10 +37,13 @@ import {
   setHudMode,
   subscribeAsrEvents,
   subscribeNativeFileDrop,
+  testAsrConnection,
   testEngine,
   vpClear,
+  vpDelete,
   vpEnroll,
   vpList,
+  vpRename,
 } from "./api";
 import { listAudioInputDevices, PcmRecorder, recordVoiceprintSample } from "./audio";
 import type {
@@ -100,6 +103,28 @@ const cheatCollapsed = ref(false);
 const focusCollapsed = ref(false);
 const lastAnalyzeAt = ref(0);
 const asrStatusMsg = ref("");
+const asrError = ref("");
+const vpModalOpen = ref(false);
+const vpNewName = ref("");
+const vpScriptIdx = ref(0);
+const vpLiveLevel = ref(0);
+const vpEditingId = ref("");
+const vpEditingName = ref("");
+const listenTestModalOpen = ref(false);
+const micTesting = ref(false);
+const micTestRemain = ref(0);
+const micTestLevel = ref(0);
+const micTestPeak = ref(0);
+const micTestStatus = ref("");
+const asrTesting = ref(false);
+const asrTestResult = ref("");
+const asrTestOk = ref<boolean | null>(null);
+
+const VOICE_SCRIPTS = [
+  "你好，欢迎参加今天的面试。方便先用两分钟介绍一下你最近主导的核心项目，以及你在里面亲手解决的最难的问题吗？",
+  "平时你在开发里主要用哪些 AI 编程工具？你觉得它给你带来了多大提效，最近有没有抓出过 AI 生成代码的隐蔽坑？",
+  "如果项目交付期需要去客户现场驻场一到两个月，配合团队一起救火推进上线，你这边整体怎么看？",
+];
 const testResult = ref("");
 const reportModalOpen = ref(false);
 const resumeModalOpen = ref(false);
@@ -352,6 +377,14 @@ function closeTopModal(): boolean {
     kbModalOpen.value = false;
     return true;
   }
+  if (vpModalOpen.value) {
+    vpModalOpen.value = false;
+    return true;
+  }
+  if (listenTestModalOpen.value) {
+    listenTestModalOpen.value = false;
+    return true;
+  }
   return false;
 }
 
@@ -541,26 +574,130 @@ async function refreshAudioDevices(askPermission = false) {
 
 async function enrollVoiceprint() {
   if (enrollingRemain.value > 0 || listening.value) return;
+  const label = vpNewName.value.trim() || `面试官 ${voiceprints.value.length + 1}`;
+  vpLiveLevel.value = 0;
   try {
-    showToast("请对准麦克风自然朗读一句话（共 5 秒）…");
+    showToast(`请照着试音词自然朗读（共 5 秒）…`);
     const b64 = await recordVoiceprintSample(
       5,
       (rem) => {
         enrollingRemain.value = rem;
       },
-      config.value?.mic_device_id || undefined
+      config.value?.mic_device_id || undefined,
+      (lvl) => {
+        vpLiveLevel.value = lvl;
+      }
     );
     enrollingRemain.value = 0;
-    const saved = await vpEnroll("面试官", b64);
+    vpLiveLevel.value = 0;
+    const saved = await vpEnroll(label, b64);
     voiceprints.value.push(saved);
-    showToast(`面试官声纹已录入：${saved.label}`);
+    vpNewName.value = "";
+    showToast(`已录入面试官声纹：${saved.label}`);
   } catch (e) {
     enrollingRemain.value = 0;
+    vpLiveLevel.value = 0;
     showToast(`声纹录入失败：${String(e)}`);
   }
 }
 
+async function handleDeleteVoiceprint(vp: VoiceprintSummary) {
+  if (!window.confirm(`确定删除面试官「${vp.label}」的声纹记录吗？`)) return;
+  try {
+    voiceprints.value = await vpDelete(vp.id);
+    showToast(`已删除声纹：${vp.label}`);
+  } catch (e) {
+    showToast(`删除声纹失败：${String(e)}`);
+  }
+}
+
+function startRenameVp(vp: VoiceprintSummary) {
+  vpEditingId.value = vp.id;
+  vpEditingName.value = vp.label;
+}
+
+async function confirmRenameVp(vp: VoiceprintSummary) {
+  const next = vpEditingName.value.trim();
+  if (!next) {
+    showToast("面试官姓名不能为空");
+    return;
+  }
+  try {
+    voiceprints.value = await vpRename(vp.id, next);
+    vpEditingId.value = "";
+    vpEditingName.value = "";
+    showToast(`已重命名为：${next}`);
+  } catch (e) {
+    showToast(`修改姓名失败：${String(e)}`);
+  }
+}
+
+function openListenTest() {
+  micTestStatus.value = "";
+  asrTestResult.value = "";
+  asrTestOk.value = null;
+  listenTestModalOpen.value = true;
+}
+
+async function runMicSelfTest() {
+  if (micTesting.value || listening.value) return;
+  micTesting.value = true;
+  micTestPeak.value = 0;
+  micTestLevel.value = 0;
+  micTestStatus.value = "请照着上方试音词朗读 5 秒，观察电平条跳动…";
+  try {
+    await recordVoiceprintSample(
+      5,
+      (rem) => {
+        micTestRemain.value = rem;
+      },
+      config.value?.mic_device_id || undefined,
+      (lvl) => {
+        micTestLevel.value = lvl;
+        if (lvl > micTestPeak.value) micTestPeak.value = lvl;
+      }
+    );
+    if (micTestPeak.value >= 6) {
+      micTestStatus.value = `麦克风拾音正常（峰值音量 ${micTestPeak.value}%）`;
+    } else {
+      micTestStatus.value = `几乎未检测到人声（峰值 ${micTestPeak.value}%），请点「设备」切换麦克风或检查系统麦克风权限`;
+    }
+  } catch (e) {
+    micTestStatus.value = `麦克风启动失败：${String(e)}`;
+  } finally {
+    micTesting.value = false;
+    micTestRemain.value = 0;
+    micTestLevel.value = 0;
+  }
+}
+
+async function runAsrSelfTest() {
+  if (!config.value || asrTesting.value) return;
+  asrTesting.value = true;
+  asrTestOk.value = null;
+  asrTestResult.value = "正在连接阿里云百炼实时 ASR 进行握手测试…";
+  try {
+    const msg = await testAsrConnection(config.value);
+    asrTestOk.value = true;
+    asrTestResult.value = msg;
+    asrError.value = "";
+  } catch (e) {
+    asrTestOk.value = false;
+    asrTestResult.value = String(e);
+  } finally {
+    asrTesting.value = false;
+  }
+}
+
+async function startListeningFromTest() {
+  listenTestModalOpen.value = false;
+  if (!listening.value) {
+    await startListening();
+  }
+}
+
 async function clearVoiceprints() {
+  if (!window.confirm("确定清空所有已录入的面试官声纹吗？")) return;
   await vpClear();
   voiceprints.value = [];
   showToast("已清空已录入声纹（将使用在线盲聚类区分说话人）");
@@ -603,6 +740,7 @@ async function startListening() {
     }
     await asrStart(config.value, currentCand.value.id, currentCand.value.name, audioMode.value);
     listening.value = true;
+    asrError.value = "";
     elapsedSec.value = 0;
     partialText.value = "";
     lastAnalyzedUttCount = currentCand.value.utterances.length;
@@ -1389,9 +1527,11 @@ onMounted(async () => {
   unlisteners = await subscribeAsrEvents({
     onPartial: (p) => {
       partialText.value = p.text;
+      asrError.value = "";
     },
     onFinal: async (p) => {
       partialText.value = "";
+      asrError.value = "";
       if (!currentCand.value || !p.text.trim()) return;
       let note: string | null = null;
       if (p.source === "dual_track") note = "双轨";
@@ -1429,6 +1569,7 @@ onMounted(async () => {
       }
     },
     onError: (msg) => {
+      asrError.value = msg;
       showToast(msg);
     },
   });
@@ -1513,7 +1654,7 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.8.3</span>
+        <span class="brand-ver">v0.8.4</span>
       </div>
 
       <div class="tree-head">
@@ -1609,12 +1750,11 @@ onBeforeUnmount(() => {
         <button
           class="dock-vp"
           :class="{ on: voiceprints.length > 0 }"
-          :disabled="enrollingRemain > 0 || listening"
-          :title="voiceprints.length ? `已录 ${voiceprints.length} 个面试官声纹，点击追加录制 5s` : '点击录制 5 秒面试官声纹'"
-          @click="enrollVoiceprint"
+          :title="voiceprints.length ? `已录 ${voiceprints.length} 个面试官声纹，点击管理/录入` : '点击管理或录入面试官声纹（含姓名与试音词）'"
+          @click="vpModalOpen = true"
         >
           <i class="status-dot" :class="{ on: voiceprints.length > 0 }"></i>
-          <span>{{ enrollingRemain > 0 ? `录音 ${enrollingRemain}s` : voiceprints.length ? `声纹(${voiceprints.length})` : "录声纹" }}</span>
+          <span>{{ enrollingRemain > 0 ? `录音 ${enrollingRemain}s` : voiceprints.length ? `声纹(${voiceprints.length})` : "声纹管理" }}</span>
         </button>
 
         <div class="dock-icons">
@@ -1658,6 +1798,9 @@ onBeforeUnmount(() => {
             <button class="btn-icon-text" title="选择拾音麦克风与耳机/虚拟声卡路由" :disabled="listening" @click="refreshAudioDevices(true); audioDeviceModalOpen = true">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></svg>
               <span>设备</span>
+            </button>
+            <button class="btn-mini" title="开场前 5 秒麦克风试音 + 百炼实时 ASR 连通性自检" :disabled="listening" @click="openListenTest">
+              试音测试
             </button>
             <div v-if="listening" class="meter" title="实时麦克风音量">
               <i :style="{ width: `${audioLevel}%` }"></i>
@@ -1858,6 +2001,14 @@ onBeforeUnmount(() => {
                   <template v-else>
                     <span class="muted-xs">点击顶部「开始收听」后，这里将实时滚动显示当前语音识别内容</span>
                   </template>
+                </div>
+              </div>
+
+              <div v-if="asrError" class="auto-err-bar">
+                <span class="truncate">语音转写异常：{{ asrError }}</span>
+                <div style="display:flex;gap:6px;flex-shrink:0;">
+                  <button class="btn-tiny" @click="activeTab = 'settings'; settingsSubTab = 'asr'">去设置</button>
+                  <button class="btn-tiny" @click="openListenTest">自检测试</button>
                 </div>
               </div>
 
@@ -2379,9 +2530,10 @@ onBeforeUnmount(() => {
         <div v-else-if="settingsSubTab === 'asr'" class="form-card">
           <div class="section-head" style="margin:0;">
             <span style="font-size:13px;font-weight:600;">拾音设备路由（适配 Mac + iPhone / 蓝牙耳机场景）</span>
-            <div style="display:flex;gap:8px;">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="btn-mini" @click="refreshAudioDevices(true)">刷新设备列表</button>
-              <button v-if="voiceprints.length" class="btn-mini" @click="clearVoiceprints">清空已录声纹 ({{ voiceprints.length }})</button>
+              <button class="btn-mini" @click="vpModalOpen = true">管理面试官声纹 ({{ voiceprints.length }})</button>
+              <button class="btn-mini" @click="openListenTest">试音与 ASR 自检</button>
             </div>
           </div>
           <div class="grid-2">
@@ -2461,7 +2613,7 @@ onBeforeUnmount(() => {
               <span><kbd>⌘ / Ctrl + Shift + H</kbd> 切换伴随浮窗</span>
               <span><kbd>⌘ / Ctrl + K</kbd> 搜索候选人</span>
             </div>
-            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.3</div>
+            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.4</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
@@ -2588,6 +2740,142 @@ onBeforeUnmount(() => {
           <div v-if="kbAnswer.cites.length" class="muted-xs" style="margin-top:6px;">
             引用来源：{{ kbAnswer.cites.join(" ｜ ") }}
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 面试官声纹管理弹窗（带姓名、标准试音词、实时电平、改名与删除） -->
+  <div v-if="vpModalOpen" class="modal-mask" @click.self="vpModalOpen = false">
+    <div class="modal-box" style="max-width:560px;">
+      <div class="modal-head">
+        <b>面试官声纹管理（共 {{ voiceprints.length }} 条）</b>
+        <button class="btn-mini" @click="vpModalOpen = false">关闭</button>
+      </div>
+      <div style="padding:18px;display:flex;flex-direction:column;gap:14px;overflow-y:auto;">
+        <div class="form-card" style="padding:14px;gap:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <b style="font-size:13px;">录入新面试官声纹</b>
+            <button class="link-btn" @click="vpScriptIdx = (vpScriptIdx + 1) % VOICE_SCRIPTS.length">换一段试音词</button>
+          </div>
+          <label class="field">
+            <span>面试官姓名 / 称呼</span>
+            <input v-model="vpNewName" placeholder="例如：王总 / 张经理 / 技术面试官" />
+          </label>
+          <div class="script-card">
+            <div class="eyebrow" style="margin-bottom:4px;">标准试音词（点击下方按钮后用自然面试语速朗读 5 秒）</div>
+            <div style="font-size:13.5px;line-height:1.65;color:var(--text-1);">「{{ VOICE_SCRIPTS[vpScriptIdx] }}」</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:12px;">
+            <button
+              class="btn-primary-sm"
+              style="padding:7px 14px;"
+              :disabled="enrollingRemain > 0 || listening"
+              @click="enrollVoiceprint"
+            >
+              {{ enrollingRemain > 0 ? `正在录制声纹… 剩余 ${enrollingRemain}s` : listening ? "请先停止当前收听再录声纹" : "开始 5 秒试音录入" }}
+            </button>
+            <div class="meter" style="flex:1;height:8px;" title="实时录音声压">
+              <i :style="{ width: `${vpLiveLevel}%` }"></i>
+            </div>
+            <span class="muted-xs num" style="width:36px;text-align:right;">{{ vpLiveLevel }}%</span>
+          </div>
+        </div>
+
+        <div>
+          <div class="section-head" style="margin-bottom:8px;">
+            <span class="section-cap" style="margin:0;">已录入的面试官声纹</span>
+            <button v-if="voiceprints.length" class="btn-mini" @click="clearVoiceprints">全部清空</button>
+          </div>
+          <div v-if="!voiceprints.length" class="muted-xs" style="padding:10px 0;">
+            暂无已录声纹（未录入时单麦模式会自动使用在线盲聚类区分双人）。
+          </div>
+          <div v-else class="vp-list">
+            <div v-for="vp in voiceprints" :key="vp.id" class="vp-item">
+              <template v-if="vpEditingId === vp.id">
+                <input
+                  v-model="vpEditingName"
+                  class="vp-rename-in"
+                  @keyup.enter="confirmRenameVp(vp)"
+                />
+                <div style="display:flex;gap:6px;">
+                  <button class="btn-primary-sm" style="padding:3px 9px;font-size:11.5px;" @click="confirmRenameVp(vp)">保存</button>
+                  <button class="btn-mini" @click="vpEditingId = ''">取消</button>
+                </div>
+              </template>
+              <template v-else>
+                <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                  <i class="status-dot on"></i>
+                  <b class="truncate">{{ vp.label }}</b>
+                  <span class="muted-xs num">{{ vp.created_at }}</span>
+                </div>
+                <div style="display:flex;gap:6px;flex-shrink:0;">
+                  <button class="btn-mini" @click="startRenameVp(vp)">改名</button>
+                  <button class="btn-mini" @click="handleDeleteVoiceprint(vp)">删除</button>
+                </div>
+              </template>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 开始收听前：试音与 ASR 连通性自检弹窗 -->
+  <div v-if="listenTestModalOpen" class="modal-mask" @click.self="listenTestModalOpen = false">
+    <div class="modal-box" style="max-width:540px;">
+      <div class="modal-head">
+        <b>收听前试音与实时语音自检</b>
+        <button class="btn-mini" @click="listenTestModalOpen = false">关闭</button>
+      </div>
+      <div style="padding:18px;display:flex;flex-direction:column;gap:14px;">
+        <div class="form-card" style="padding:14px;gap:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <b style="font-size:13px;">1. 麦克风拾音试音（本地 5 秒检测）</b>
+            <button class="link-btn" @click="vpScriptIdx = (vpScriptIdx + 1) % VOICE_SCRIPTS.length">换一段试音词</button>
+          </div>
+          <div class="script-card">
+            <div class="muted-xs" style="margin-bottom:4px;">请点击试音后对着麦克风朗读：</div>
+            <div style="font-size:13px;line-height:1.6;color:var(--text-1);">「{{ VOICE_SCRIPTS[vpScriptIdx] }}」</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <button class="btn-mini" :disabled="micTesting || listening" @click="runMicSelfTest">
+              {{ micTesting ? `试音中… 剩余 ${micTestRemain}s` : "开始 5 秒麦克风试音" }}
+            </button>
+            <div class="meter" style="flex:1;height:8px;">
+              <i :style="{ width: `${micTestLevel}%` }"></i>
+            </div>
+            <span class="muted-xs num">峰值 {{ micTestPeak }}%</span>
+          </div>
+          <div v-if="micTestStatus" class="muted-xs" :style="{ color: micTestPeak >= 6 ? 'var(--live)' : 'var(--danger)' }">
+            {{ micTestStatus }}
+          </div>
+        </div>
+
+        <div class="form-card" style="padding:14px;gap:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <b style="font-size:13px;">2. 阿里云百炼实时 ASR 通道与额度检测</b>
+            <button class="btn-mini" :disabled="asrTesting" @click="runAsrSelfTest">
+              {{ asrTesting ? "检测中…" : "测试 ASR 连通性" }}
+            </button>
+          </div>
+          <div
+            v-if="asrTestResult"
+            class="muted-xs"
+            :style="{ color: asrTestOk === true ? 'var(--live)' : asrTestOk === false ? 'var(--danger)' : 'var(--text-2)', lineHeight: '1.6', overflowWrap: 'anywhere' }"
+          >
+            {{ asrTestResult }}
+          </div>
+          <div v-else class="muted-xs">
+            点击右上角「测试 ASR 连通性」可提前验证 API Key、模型名称与免费额度/计费状态，避免面试中途不出字。
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button class="btn-mini" @click="listenTestModalOpen = false; activeTab = 'settings'; settingsSubTab = 'asr'">去语音设置</button>
+          <button class="btn-primary-sm" style="padding:8px 16px;" @click="startListeningFromTest">
+            检测完成 · 立即开始收听
+          </button>
         </div>
       </div>
     </div>
@@ -3218,4 +3506,17 @@ kbd {
 }
 .delta-box.up .delta-tag { background: var(--live-soft); color: var(--live); }
 .delta-box.down .delta-tag { background: var(--danger-soft); color: var(--danger); }
+.script-card {
+  background: var(--surface); border: 1px dashed var(--border-strong); border-radius: 9px; padding: 10px 12px;
+}
+.vp-list { display: flex; flex-direction: column; gap: 6px; }
+.vp-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 12px; border-radius: 9px; background: var(--bg); border: 1px solid var(--border);
+  font-size: 13px;
+}
+.vp-rename-in {
+  flex: 1; background: var(--surface); border: 1px solid var(--brand); border-radius: 6px;
+  padding: 4px 8px; color: var(--text-1); font-size: 13px; outline: none;
+}
 </style>

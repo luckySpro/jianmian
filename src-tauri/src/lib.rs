@@ -567,6 +567,21 @@ fn cmd_vp_clear() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn cmd_vp_delete(id: String) -> Result<Vec<VoiceprintSummary>, String> {
+    voiceprint::delete_profile(&id)
+}
+
+#[tauri::command]
+fn cmd_vp_rename(id: String, label: String) -> Result<Vec<VoiceprintSummary>, String> {
+    voiceprint::rename_profile(&id, &label)
+}
+
+#[tauri::command]
+async fn cmd_test_asr(cfg: AppConfig) -> Result<String, String> {
+    asr::test_asr_connection(&cfg).await
+}
+
+#[tauri::command]
 async fn cmd_parse_jd_to_rubric(
     cfg: AppConfig,
     jd_text: String,
@@ -684,7 +699,10 @@ pub fn run() {
             cmd_analyze_audio_file,
             cmd_vp_list,
             cmd_vp_enroll,
+            cmd_vp_delete,
+            cmd_vp_rename,
             cmd_vp_clear,
+            cmd_test_asr,
             cmd_asr_start,
             cmd_asr_push_audio,
             cmd_asr_stop,

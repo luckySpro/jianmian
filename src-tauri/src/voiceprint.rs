@@ -295,6 +295,31 @@ pub fn clear_profiles() -> Result<(), String> {
     atomic_write_json(&vp_path()?, &Vec::<VoiceprintProfile>::new())
 }
 
+pub fn delete_profile(id: &str) -> Result<Vec<VoiceprintSummary>, String> {
+    let mut list = load_profiles()?;
+    let before = list.len();
+    list.retain(|p| p.id != id);
+    if list.len() == before {
+        return Err("未找到指定声纹记录".to_string());
+    }
+    atomic_write_json(&vp_path()?, &list)?;
+    list_summaries()
+}
+
+pub fn rename_profile(id: &str, new_label: &str) -> Result<Vec<VoiceprintSummary>, String> {
+    let clean = new_label.trim();
+    if clean.is_empty() {
+        return Err("面试官姓名不能为空".to_string());
+    }
+    let mut list = load_profiles()?;
+    let Some(target) = list.iter_mut().find(|p| p.id == id) else {
+        return Err("未找到指定声纹记录".to_string());
+    };
+    target.label = clean.to_string();
+    atomic_write_json(&vp_path()?, &list)?;
+    list_summaries()
+}
+
 fn update_centroid(centroid: &mut Vec<f32>, count: usize, sample: &[f32]) {
     let w = 1.0 / (count as f32 + 1.0).min(12.0);
     for (c, &s) in centroid.iter_mut().zip(sample.iter()) {

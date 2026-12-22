@@ -538,6 +538,21 @@ export async function vpClear(): Promise<void> {
   if (isTauri()) await invoke("cmd_vp_clear");
 }
 
+export async function vpDelete(id: string): Promise<VoiceprintSummary[]> {
+  if (!isTauri()) return [];
+  return invoke<VoiceprintSummary[]>("cmd_vp_delete", { id });
+}
+
+export async function vpRename(id: string, label: string): Promise<VoiceprintSummary[]> {
+  if (!isTauri()) return [];
+  return invoke<VoiceprintSummary[]>("cmd_vp_rename", { id, label });
+}
+
+export async function testAsrConnection(cfg: AppConfig): Promise<string> {
+  if (!isTauri()) throw new Error("请在桌面端窗口中测试实时语音转写连接");
+  return invoke<string>("cmd_test_asr", { cfg });
+}
+
 export async function asrStart(
   cfg: AppConfig,
   candidateId: string,

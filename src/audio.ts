@@ -162,11 +162,12 @@ export class PcmRecorder {
   }
 }
 
-/** 录制固定秒数的 16kHz PCM 音频，用于 5 秒录入面试官声纹 */
+/** 录制固定秒数的 16kHz PCM 音频，用于 5 秒录入面试官声纹（支持实时音量回调） */
 export async function recordVoiceprintSample(
   seconds: number,
   onTick?: (remainSec: number) => void,
-  deviceId?: string
+  deviceId?: string,
+  onLevel?: (level: number) => void
 ): Promise<string> {
   const audioConstraint: MediaTrackConstraints = {
     echoCancellation: true,
@@ -188,7 +189,13 @@ export async function recordVoiceprintSample(
   let totalSamples = 0;
 
   processor.onaudioprocess = (ev) => {
-    const pcm = downsampleToPcm16(ev.inputBuffer.getChannelData(0), inputRate);
+    const input = ev.inputBuffer.getChannelData(0);
+    if (onLevel) {
+      let sum = 0;
+      for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
+      onLevel(Math.min(100, Math.round(Math.sqrt(sum / input.length) * 420)));
+    }
+    const pcm = downsampleToPcm16(input, inputRate);
     chunks.push(pcm);
     totalSamples += pcm.length;
   };

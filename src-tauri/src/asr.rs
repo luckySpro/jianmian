@@ -599,3 +599,98 @@ impl AsrManager {
         Ok(saved_audio)
     }
 }
+
+/// 开始收听前一键检测百炼实时 ASR 连通性、Key 与额度状态（握手等待 task-started）
+pub async fn test_asr_connection(cfg: &AppConfig) -> Result<String, String> {
+    let api_key = cfg.dashscope_api_key.trim().to_string();
+    if api_key.is_empty() {
+        return Err("未填写阿里云百炼 DASHSCOPE_API_KEY，请先到「全局设置 → 语音转写与声纹」配置".to_string());
+    }
+    let model = if cfg.dashscope_asr_model.trim().is_empty() {
+        "paraformer-realtime-v2".to_string()
+    } else {
+        cfg.dashscope_asr_model.trim().to_string()
+    };
+
+    let ws_url = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| format!("构造 ASR WebSocket 请求失败: {e}"))?;
+    let auth_val = HeaderValue::from_str(&format!("Bearer {api_key}"))
+        .map_err(|_| "无效的 DASHSCOPE_API_KEY 字符".to_string())?;
+    req.headers_mut().insert("Authorization", auth_val);
+    req.headers_mut()
+        .insert("user-agent", HeaderValue::from_static("interview-copilot/0.8"));
+
+    let (ws_stream, _) = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .map_err(|_| "连接百炼 ASR 超时（8 秒），请检查网络或代理".to_string())?
+    .map_err(|e| format!("连接百炼 ASR 失败: {e}"))?;
+
+    let (mut write, mut read) = ws_stream.split();
+    let task_id = Uuid::new_v4().simple().to_string();
+    let run_task = json!({
+        "header": {
+            "action": "run-task",
+            "task_id": task_id,
+            "streaming": "duplex"
+        },
+        "payload": {
+            "task_group": "audio",
+            "task": "asr",
+            "function": "recognition",
+            "model": model,
+            "parameters": {
+                "format": "pcm",
+                "sample_rate": 16000
+            },
+            "input": {}
+        }
+    });
+    write
+        .send(Message::Text(run_task.to_string().into()))
+        .await
+        .map_err(|e| format!("发送 ASR 握手指令失败: {e}"))?;
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(msg) = read.next().await {
+            match msg {
+                Ok(Message::Text(txt)) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        let event = v["header"]["event"].as_str().unwrap_or("");
+                        if event == "task-started" {
+                            return Ok(format!("百炼实时 ASR ({model}) 连通正常，额度与通道已就绪"));
+                        } else if event == "task-failed" {
+                            let err = v["header"]["error_message"]
+                                .as_str()
+                                .unwrap_or("百炼 ASR 返回 task-failed");
+                            return Err(err.to_string());
+                        }
+                    }
+                }
+                Ok(Message::Close(_)) | Err(_) => {
+                    return Err("百炼 ASR 连接异常断开，请检查 API Key 是否有效".to_string());
+                }
+                _ => {}
+            }
+        }
+        Err("未收到百炼 ASR 握手响应".to_string())
+    })
+    .await
+    .map_err(|_| "等待百炼 ASR 握手超时（8 秒）".to_string())?;
+
+    let finish = json!({
+        "header": {
+            "action": "finish-task",
+            "task_id": task_id,
+            "streaming": "duplex"
+        },
+        "payload": { "input": {} }
+    });
+    let _ = write.send(Message::Text(finish.to_string().into())).await;
+    let _ = write.close().await;
+    wait_res
+}
