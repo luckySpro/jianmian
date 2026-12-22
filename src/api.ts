@@ -7,6 +7,7 @@ import type {
   AppConfig,
   AsrEventPayload,
   AsrStatusPayload,
+  AudioReconstructResult,
   AudioSlicePayload,
   Candidate,
   CliToolStatus,
@@ -519,9 +520,9 @@ export async function analyzeAudioFile(
   cfg: AppConfig,
   audioPath: string,
   candidate: Candidate
-): Promise<RadarSignal[]> {
-  if (!isTauri()) throw new Error("请在桌面端窗口中运行原声精听");
-  return invoke<RadarSignal[]>("cmd_analyze_audio_file", { cfg, audioPath, candidate });
+): Promise<AudioReconstructResult> {
+  if (!isTauri()) throw new Error("请在桌面端窗口中运行原声精听与对话重构");
+  return invoke<AudioReconstructResult>("cmd_analyze_audio_file", { cfg, audioPath, candidate });
 }
 
 export async function vpList(): Promise<VoiceprintSummary[]> {

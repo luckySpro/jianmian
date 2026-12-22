@@ -733,12 +733,18 @@ pub async fn generate_final_report(
     invoke_llm(cfg, Some(&cfg.text_model), &sys, &user, None, 120).await
 }
 
-/// Track B：把完整归档录音按 chunk_sec 切片，结合 ASR 逐字稿逐段对照复核
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioReconstructResult {
+    pub signals: Vec<RadarSignal>,
+    pub utterances: Vec<crate::domain::Utterance>,
+}
+
+/// Track B：把完整归档录音按 chunk_sec 切片，按多面试官对 1 位候选人场景重听、重构清晰对话并输出校准雷达
 pub async fn analyze_audio_file(
     cfg: &AppConfig,
     audio_path: &str,
     cand: &Candidate,
-) -> Result<Vec<RadarSignal>, String> {
+) -> Result<AudioReconstructResult, String> {
     if cfg.analyzer_backend != "agy" {
         return Err("原声对照 ASR 复核当前仅支持 Antigravity CLI (agy) 引擎".to_string());
     }
@@ -810,9 +816,21 @@ pub async fn analyze_audio_file(
     }
 
     let mut all_signals: Vec<RadarSignal> = Vec::new();
+    let mut all_utterances: Vec<crate::domain::Utterance> = Vec::new();
     let total = chunk_files.len();
+    let chunk_sec = cfg.audio_chunk_sec.max(30) as usize;
     for (idx, cf) in chunk_files.iter().enumerate() {
-        let range = format!("第 {}/{} 段", idx + 1, total);
+        let start_s = idx * chunk_sec;
+        let end_s = (idx + 1) * chunk_sec;
+        let range = format!(
+            "第 {}/{} 段 {:02}:{:02}–{:02}:{:02}",
+            idx + 1,
+            total,
+            start_s / 60,
+            start_s % 60,
+            end_s / 60,
+            end_s % 60
+        );
         let rev = review_audio_slice_with_asr(
             cfg,
             &cf.display().to_string(),
@@ -822,8 +840,31 @@ pub async fn analyze_audio_file(
         )
         .await?;
         all_signals.extend(rev.signals);
+        for (ti, turn) in rev.cleaned_turns.into_iter().enumerate() {
+            let ts = if !turn.ts_hint.trim().is_empty() {
+                turn.ts_hint.trim().to_string()
+            } else {
+                let approx = start_s + ti * 8;
+                format!("{:02}:{:02}", approx / 60, approx % 60)
+            };
+            let note = if turn.role == "interviewer" && !turn.speaker.trim().is_empty() {
+                format!("原声重构 · {}", turn.speaker.trim())
+            } else {
+                "原声重构".to_string()
+            };
+            all_utterances.push(crate::domain::Utterance {
+                id: format!("u-re-{idx}-{ti}-{}", &uuid::Uuid::new_v4().to_string()[..6]),
+                role: turn.role,
+                text: turn.text,
+                ts,
+                audio_note: Some(note),
+            });
+        }
     }
-    Ok(all_signals)
+    Ok(AudioReconstructResult {
+        signals: all_signals,
+        utterances: all_utterances,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -836,6 +877,10 @@ pub struct AsrCorrectionItem {
 pub struct CleanedTurn {
     pub role: String, // "interviewer" | "candidate"
     pub text: String,
+    #[serde(default)]
+    pub speaker: String, // e.g. "面试官1" / "王总" / "候选人"
+    #[serde(default)]
+    pub ts_hint: String, // e.g. "01:25"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -866,12 +911,28 @@ pub async fn review_audio_slice_with_asr(
         asr_window_text.chars().take(6000).collect()
     };
 
+    let interviewer_names: String = crate::voiceprint::list_summaries()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| v.label)
+        .collect::<Vec<_>>()
+        .join("、");
+    let panel_hint = if interviewer_names.is_empty() {
+        "现场通常是多位面试官（可标记为 面试官1 / 面试官2）面 1 位候选人".to_string()
+    } else {
+        format!("已登记面试官包括：{interviewer_names}（现场通常是多位面试官面 1 位候选人）")
+    };
+
     let prompt = format!(
         "请先调用 `read_file` 亲耳精听候选人 {} 的面试原声录音切片（{}）：{}\n\n\
-        【同一时间段的实时 ASR 识别文本（请逐句对照原声复核）】\n{}\n\n\
+        【关键场景与智能角色判断要求】\n\
+        - {}，候选人只有唯一 1 人（{}）。\n\
+        - 请同时结合声音音色与语义上下文智能区分角色：凡是发问、追问项目细节、介绍公司/岗位/薪资/驻场要求、控场推进的均为 interviewer（可在 speaker 中区分 面试官1/面试官2 或对应姓名）；凡是自我介绍、回答个人项目与技术细节、表达个人意愿的均为唯一的 candidate。\n\
+        - 务必把该段原声完整重构为结构清晰、标点自然、无碎句乱码的对话轮次 cleaned_turns，纠正所有 ASR 错别字与技术术语。\n\n\
+        【同一时间段的实时 ASR 识别文本（供参考纠错，一切以真实原声为准）】\n{}\n\n\
         请输出 5 类结构化校准结果：\n\
-        1. asr_corrections：ASR 误听/错别字/技术术语纠错（原 ASR 错误片段 → 原声实际内容，尽量给精确可替换的词或短句）\n\
-        2. cleaned_turns：按真实原声整理后的清晰对话轮次（role 只能是 \"interviewer\" 或 \"candidate\"，合并碎句、修正错别字与角色，若该时段全是静音则输出空数组）\n\
+        1. asr_corrections：ASR 误听/错别字/技术术语纠错（原 ASR 错误片段 → 原声实际内容）\n\
+        2. cleaned_turns：按真实原声重构后的清晰对话轮次（role 只能是 \"interviewer\" 或 \"candidate\"，speaker 填如 \"面试官1\"/\"面试官2\" 或候选人名，ts_hint 填该句大致时间如 \"01:20\"；若该时段全是静音则输出空数组）\n\
         3. tone_signals：语气信号（自信流畅/明显犹豫/疑似照念/回避转折）\n\
         4. verified_facts：原声核实的关键事实\n\
         5. risk_flags：风险预警\n\n\
@@ -879,7 +940,7 @@ pub async fn review_audio_slice_with_asr(
         {{\n\
           \"audio_summary\": \"一句话总结该段原声复核结论\",\n\
           \"asr_corrections\": [{{\"asr\": \"原ASR误听词或短句\", \"actual\": \"实际原声\", \"note\": \"简述\"}}],\n\
-          \"cleaned_turns\": [{{\"role\": \"interviewer|candidate\", \"text\": \"纠错整理后的完整原话\"}}],\n\
+          \"cleaned_turns\": [{{\"role\": \"interviewer|candidate\", \"speaker\": \"面试官1|面试官2|候选人\", \"ts_hint\": \"01:20\", \"text\": \"重构整理后的完整原话\"}}],\n\
           \"tone_signals\": [{{\"tag\": \"标签\", \"detail\": \"依据\"}}],\n\
           \"verified_facts\": [\"事实1\"],\n\
           \"risk_flags\": [\"风险1\"]\n\
@@ -887,6 +948,8 @@ pub async fn review_audio_slice_with_asr(
         candidate_name,
         time_range,
         p.display(),
+        panel_hint,
+        candidate_name,
         asr_excerpt
     );
     let raw = invoke_llm(
@@ -933,6 +996,8 @@ pub async fn review_audio_slice_with_asr(
                 cleaned_turns.push(CleanedTurn {
                     role: role.to_string(),
                     text: text.to_string(),
+                    speaker: item["speaker"].as_str().unwrap_or("").trim().to_string(),
+                    ts_hint: item["ts_hint"].as_str().unwrap_or("").trim().to_string(),
                 });
             }
         }

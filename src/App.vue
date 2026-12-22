@@ -81,6 +81,7 @@ const analyzing = ref(false);
 const parsingResume = ref(false);
 const generatingReport = ref(false);
 const analyzingAudio = ref(false);
+const reconstructBackup = ref<{ candId: string; utterances: Candidate["utterances"] } | null>(null);
 const testingEngine = ref(false);
 const detectingCli = ref(false);
 const parsingJd = ref(false);
@@ -1072,28 +1073,54 @@ async function runGenerateReport() {
   }
 }
 
+async function undoAudioReconstruct() {
+  if (!currentCand.value || !reconstructBackup.value) return;
+  if (reconstructBackup.value.candId !== currentCand.value.id) return;
+  currentCand.value.utterances = reconstructBackup.value.utterances;
+  reconstructBackup.value = null;
+  await persistAllPositions();
+  showToast("已恢复重构前的原始对话实录");
+}
+
 async function runAudioCalibration() {
   if (!config.value || !currentCand.value || analyzingAudio.value) return;
   if (!currentCand.value.last_audio_path) {
-    showToast("当前候选人尚无归档录音，请先完成一次收听");
+    showToast("当前候选人尚无归档录音，请先完成一次收听或上传录音");
     return;
   }
   analyzingAudio.value = true;
   try {
-    const sigs = await analyzeAudioFile(
+    const res = await analyzeAudioFile(
       config.value,
       currentCand.value.last_audio_path,
       currentCand.value
     );
-    if (sigs.length) {
-      currentCand.value.signals = [...sigs, ...currentCand.value.signals].slice(0, 16);
-      await persistAllPositions();
-      showToast(`原声精听完成，新增 ${sigs.length} 条校准信号`);
+    const msgs: string[] = [];
+    if (res.utterances?.length) {
+      // 备份重构前记录（支持一键撤销），并用原声重听重构的清晰多面试官对话替换
+      reconstructBackup.value = {
+        candId: currentCand.value.id,
+        utterances: JSON.parse(JSON.stringify(currentCand.value.utterances)),
+      };
+      currentCand.value.utterances = res.utterances;
+      msgs.push(`已重听并重构 ${res.utterances.length} 轮清晰对话`);
+    }
+    if (res.signals?.length) {
+      currentCand.value.signals = [...res.signals, ...currentCand.value.signals].slice(0, 24);
+      msgs.push(`新增 ${res.signals.length} 条校准信号`);
+    }
+    await persistAllPositions();
+    scrollTranscriptToBottom();
+    if (msgs.length) {
+      showToast(`原声复核完成：${msgs.join(" · ")}`);
+      if (!analyzing.value) {
+        void runLiveAnalysis(true);
+      }
     } else {
-      showToast("原声精听完成，未发现明显异常");
+      showToast("原声复核完成，未发现明显异常");
     }
   } catch (e) {
-    showToast(`原声精听失败：${String(e)}`);
+    showToast(`原声复核失败：${String(e)}`);
   } finally {
     analyzingAudio.value = false;
   }
@@ -1535,7 +1562,11 @@ onMounted(async () => {
       if (!currentCand.value || !p.text.trim()) return;
       let note: string | null = null;
       if (p.source === "dual_track") note = "双轨";
-      else if (p.source === "voiceprint") note = `声纹 ${p.similarity.toFixed(2)}`;
+      else if (p.source === "voiceprint") {
+        note = p.speaker_label
+          ? `声纹 · ${p.speaker_label} ${p.similarity.toFixed(2)}`
+          : `声纹 ${p.similarity.toFixed(2)}`;
+      } else if (p.source === "semantic") note = "语义智能判定";
       else if (p.source === "cluster") note = `聚类 ${p.similarity.toFixed(2)}`;
       const nextRole = p.role === "interviewer" ? "interviewer" : "candidate";
       const cleanText = p.text.trim();
@@ -1735,7 +1766,7 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.8.5</span>
+        <span class="brand-ver">v0.8.6</span>
       </div>
 
       <div class="tree-head">
@@ -2036,6 +2067,14 @@ onBeforeUnmount(() => {
                       {{ analyzing ? "实时分析中…" : autoAnalyzeError ? "分析异常 · 点此重试" : (listening && autoAnalyze ? "自动分析运行中" : "自动分析待机") }}
                     </span>
                   </span>
+                  <button
+                    v-if="reconstructBackup && reconstructBackup.candId === currentCand.id"
+                    class="btn-mini"
+                    title="恢复原声重构前的原始实录"
+                    @click="undoAudioReconstruct"
+                  >
+                    撤销重构
+                  </button>
                   <button class="btn-mini" @click="swapAllRoles">角色全互换</button>
                   <button class="btn-mini" @click="clearCurrentUtterances">清空</button>
                 </div>
@@ -2217,9 +2256,10 @@ onBeforeUnmount(() => {
                     v-if="currentCand.last_audio_path"
                     class="btn-mini"
                     :disabled="analyzingAudio"
+                    title="亲耳重听完整归档录音，按多面试官对 1 位候选人场景重构清晰对话并刷新评分"
                     @click="runAudioCalibration"
                   >
-                    {{ analyzingAudio ? "复核中…" : "重听对照复核" }}
+                    {{ analyzingAudio ? "重构复核中…" : "重听重构对话" }}
                   </button>
                 </div>
               </div>
@@ -2694,7 +2734,7 @@ onBeforeUnmount(() => {
               <span><kbd>⌘ / Ctrl + Shift + H</kbd> 切换伴随浮窗</span>
               <span><kbd>⌘ / Ctrl + K</kbd> 搜索候选人</span>
             </div>
-            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.5</div>
+            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.6</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>

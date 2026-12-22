@@ -220,6 +220,13 @@ export interface AsrCorrectionItem {
 export interface CleanedTurn {
   role: "interviewer" | "candidate" | string;
   text: string;
+  speaker?: string;
+  ts_hint?: string;
+}
+
+export interface AudioReconstructResult {
+  signals: RadarSignal[];
+  utterances: Utterance[];
 }
 
 export interface AudioSlicePayload {
@@ -235,7 +242,8 @@ export interface AsrEventPayload {
   channel: string;
   role: "interviewer" | "candidate" | string;
   similarity: number;
-  source: "dual_track" | "voiceprint" | "cluster" | "fallback" | "partial" | string;
+  source: "dual_track" | "voiceprint" | "cluster" | "semantic" | "fallback" | "partial" | string;
   text: string;
   ts: string;
+  speaker_label?: string | null;
 }

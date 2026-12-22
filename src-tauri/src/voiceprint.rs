@@ -29,9 +29,10 @@ pub struct VoiceprintSummary {
 
 #[derive(Debug, Clone)]
 pub struct SpeakerDecision {
-    pub role: String,       // "interviewer" | "candidate"
-    pub similarity: f32,    // 0.0 ~ 1.0
-    pub source: String,     // "voiceprint" | "cluster" | "fallback"
+    pub role: String,               // "interviewer" | "candidate"
+    pub similarity: f32,            // 0.0 ~ 1.0
+    pub source: String,             // "voiceprint" | "cluster" | "fallback"
+    pub speaker_label: Option<String>,
 }
 
 /// 滚动 16kHz mono i16 PCM 环形缓冲区，按流绝对毫秒偏移切片
@@ -350,26 +351,33 @@ impl VoiceprintManager {
                 role: fallback_role,
                 similarity: 0.0,
                 source: "fallback".to_string(),
+                speaker_label: None,
             };
         };
 
-        // 1. 若已录入面试官声纹，优先直接比对余弦相似度
+        // 1. 若已录入面试官声纹（支持多位面试官），优先直接比对余弦相似度并记录匹配姓名
         if let Ok(profiles) = load_profiles() {
             if !profiles.is_empty() {
-                let best_sim = profiles
-                    .iter()
-                    .map(|p| cosine_sim(&emb, &p.embedding))
-                    .fold(0.0f32, f32::max);
-                let role = if best_sim >= threshold {
-                    "interviewer".to_string()
+                let mut best_sim = 0.0f32;
+                let mut best_label: Option<String> = None;
+                for p in &profiles {
+                    let sim = cosine_sim(&emb, &p.embedding);
+                    if sim > best_sim {
+                        best_sim = sim;
+                        best_label = Some(p.label.clone());
+                    }
+                }
+                let (role, matched_label) = if best_sim >= threshold {
+                    ("interviewer".to_string(), best_label)
                 } else {
-                    "candidate".to_string()
+                    ("candidate".to_string(), None)
                 };
                 self.last_role = role.clone();
                 return SpeakerDecision {
                     role,
-                    similarity: best_sim,
+                    similarity: best_sim.max(0.0),
                     source: "voiceprint".to_string(),
+                    speaker_label: matched_label,
                 };
             }
         }
@@ -385,6 +393,7 @@ impl VoiceprintManager {
                     role: "interviewer".to_string(),
                     similarity: 1.0,
                     source: "cluster".to_string(),
+                    speaker_label: None,
                 }
             }
             (Some(c1), None) => {
@@ -397,6 +406,7 @@ impl VoiceprintManager {
                         role: "interviewer".to_string(),
                         similarity: s1,
                         source: "cluster".to_string(),
+                        speaker_label: None,
                     }
                 } else {
                     self.c2 = Some(emb);
@@ -406,6 +416,7 @@ impl VoiceprintManager {
                         role: "candidate".to_string(),
                         similarity: 1.0 - s1,
                         source: "cluster".to_string(),
+                        speaker_label: None,
                     }
                 }
             }
@@ -420,6 +431,7 @@ impl VoiceprintManager {
                         role: "interviewer".to_string(),
                         similarity: s1,
                         source: "cluster".to_string(),
+                        speaker_label: None,
                     }
                 } else {
                     update_centroid(c2, self.c2_count, &emb);
@@ -429,6 +441,7 @@ impl VoiceprintManager {
                         role: "candidate".to_string(),
                         similarity: s2,
                         source: "cluster".to_string(),
+                        speaker_label: None,
                     }
                 }
             }

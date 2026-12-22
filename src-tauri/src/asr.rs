@@ -32,6 +32,7 @@ pub struct AsrEventPayload {
     pub source: String,     // "dual_track" | "voiceprint" | "cluster" | "fallback"
     pub text: String,
     pub ts: String,
+    pub speaker_label: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -408,8 +409,8 @@ impl AsrManager {
                                             }
 
                                             if is_end {
-                                                let (role, similarity, source) = if ch_name == "interviewer" || ch_name == "candidate" {
-                                                    (ch_name.clone(), 1.0, "dual_track".to_string())
+                                                let (mut role, similarity, mut source, speaker_label) = if ch_name == "interviewer" || ch_name == "candidate" {
+                                                    (ch_name.clone(), 1.0, "dual_track".to_string(), None)
                                                 } else {
                                                     let pcm_slice = ring_clone
                                                         .lock()
@@ -417,14 +418,45 @@ impl AsrManager {
                                                         .unwrap_or_default();
                                                     if let Ok(mut vp) = vp_clone.lock() {
                                                         let dec = vp.classify(&pcm_slice, threshold);
-                                                        (dec.role, dec.similarity, dec.source)
+                                                        (dec.role, dec.similarity, dec.source, dec.speaker_label)
                                                     } else {
-                                                        ("candidate".to_string(), 0.0, "fallback".to_string())
+                                                        ("candidate".to_string(), 0.0, "fallback".to_string(), None)
                                                     }
                                                 };
+                                                // 多面试官对 1 候选人场景：声纹未命中或盲聚类置信度偏低时，结合提问/自述语义智能校准
+                                                if source == "fallback" || (source == "cluster" && similarity < 0.62) {
+                                                    let is_interviewer_cue = text.contains("介绍一下")
+                                                        || text.contains("讲讲你")
+                                                        || text.contains("说说你")
+                                                        || text.contains("你平时")
+                                                        || text.contains("你觉得")
+                                                        || text.contains("能接受")
+                                                        || text.contains("为什么离职")
+                                                        || text.contains("期望薪资")
+                                                        || text.contains("有什么想问")
+                                                        || text.contains("我们这边")
+                                                        || text.ends_with("吗？")
+                                                        || text.ends_with("呢？");
+                                                    let is_candidate_cue = text.starts_with("我之前")
+                                                        || text.starts_with("我在上家")
+                                                        || text.starts_with("我主要负责")
+                                                        || text.starts_with("我毕业")
+                                                        || text.starts_with("我目前");
+                                                    if is_interviewer_cue && !is_candidate_cue {
+                                                        role = "interviewer".to_string();
+                                                        source = "semantic".to_string();
+                                                    } else if is_candidate_cue && !is_interviewer_cue {
+                                                        role = "candidate".to_string();
+                                                        source = "semantic".to_string();
+                                                    }
+                                                }
                                                 if let Some(tb_arc) = &tb_for_task {
                                                     if let Ok(mut tb) = tb_arc.lock() {
-                                                        let role_cn = if role == "interviewer" { "面试官" } else { "候选人" };
+                                                        let role_cn = if role == "interviewer" {
+                                                            speaker_label.as_deref().unwrap_or("面试官")
+                                                        } else {
+                                                            "候选人"
+                                                        };
                                                         tb.asr_lines.push(format!("[{}] {}: {}", ts, role_cn, text));
                                                     }
                                                 }
@@ -435,6 +467,7 @@ impl AsrManager {
                                                     source,
                                                     text: text.to_string(),
                                                     ts,
+                                                    speaker_label,
                                                 });
                                             } else {
                                                 let preview_role = if ch_name == "interviewer" { "interviewer" } else { "candidate" };
@@ -445,6 +478,7 @@ impl AsrManager {
                                                     source: "partial".to_string(),
                                                     text: text.to_string(),
                                                     ts,
+                                                    speaker_label: None,
                                                 });
                                             }
                                         } else if event == "task-failed" {

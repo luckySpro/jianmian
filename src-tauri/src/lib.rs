@@ -544,7 +544,7 @@ async fn cmd_analyze_audio_file(
     cfg: AppConfig,
     audio_path: String,
     candidate: Candidate,
-) -> Result<Vec<RadarSignal>, String> {
+) -> Result<engine::AudioReconstructResult, String> {
     engine::analyze_audio_file(&cfg, &audio_path, &candidate).await
 }
 
