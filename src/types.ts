@@ -19,7 +19,7 @@ export interface AppConfig {
   openai_model: string;
   dashscope_api_key: string;
   dashscope_asr_model: string;
-  vp_threshold: number;
+  speaker_threshold: number;
   auto_analyze_interval_sec: number;
   audio_chunk_sec: number;
   audio_analysis_enabled: boolean;
@@ -205,6 +205,8 @@ export interface VoiceprintSummary {
   id: string;
   label: string;
   created_at: string;
+  /** 旧版算法录入，需要重新录入才能参与识别 */
+  outdated: boolean;
 }
 
 export interface AsrStatusPayload {

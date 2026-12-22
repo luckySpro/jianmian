@@ -3,13 +3,14 @@ use crate::config::AppConfig;
 use crate::domain::RadarSignal;
 use crate::engine::{self, AsrCorrectionItem, CleanedTurn};
 use crate::storage::app_data_dir;
-use crate::voiceprint::{AudioRingBuffer, VoiceprintManager};
+use crate::speaker_embed;
+use crate::voiceprint::{self, AudioRingBuffer, SpeakerDecision, SpeakerSegment, TimedWord, VoiceprintManager};
 use base64::Engine as _;
 use chrono::Local;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -175,6 +176,100 @@ fn spawn_track_b_slice(job: TrackBJob) {
     });
 }
 
+/// 取出百炼返回的字级时间戳，换算成流绝对时间；text 从整句原文切出，保留标点和空格
+fn timed_words(sentence: &Value, offset_ms: u64) -> Vec<TimedWord> {
+    let full = sentence["text"].as_str().unwrap_or("").trim();
+    let begin = sentence["begin_time"].as_u64().unwrap_or(0);
+    let raw: Vec<(u64, u64, &str)> = sentence["words"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            let b = w["begin_time"].as_u64()?;
+            let text = w["text"].as_str()?.trim();
+            (!text.is_empty()).then(|| (b, w["end_time"].as_u64().unwrap_or(b), text))
+        })
+        .collect();
+
+    // 每个字在整句中的起始位置；有任何一个对不上就不切分，避免丢字
+    let mut starts = Vec::with_capacity(raw.len());
+    let mut pos = 0;
+    for (_, _, text) in &raw {
+        let Some(found) = full[pos..].find(text) else {
+            starts.clear();
+            break;
+        };
+        starts.push(pos + found);
+        pos += found + text.len();
+    }
+    if starts.is_empty() {
+        // end_time 在最终结果里也可能为 null，此时用最后一个字的结束时间
+        let end = sentence["end_time"]
+            .as_u64()
+            .or_else(|| raw.last().map(|w| w.1))
+            .unwrap_or(begin + 400);
+        return vec![TimedWord {
+            begin_ms: begin + offset_ms,
+            end_ms: end + offset_ms,
+            text: full.to_string(),
+        }];
+    }
+    starts[0] = 0;
+    raw.iter()
+        .enumerate()
+        .map(|(i, (b, e, _))| TimedWord {
+            begin_ms: b + offset_ms,
+            end_ms: e + offset_ms,
+            text: full[starts[i]..starts.get(i + 1).copied().unwrap_or(full.len())].to_string(),
+        })
+        .collect()
+}
+
+fn identify_speakers(
+    ring: &StdMutex<AudioRingBuffer>,
+    vp: &StdMutex<VoiceprintManager>,
+    words: &[TimedWord],
+    threshold: f32,
+) -> Vec<SpeakerSegment> {
+    let profiles = voiceprint::load_profiles().unwrap_or_default();
+    let Ok(mut vp) = vp.lock() else {
+        return Vec::new();
+    };
+    vp.identify(
+        words,
+        &profiles,
+        threshold,
+        |b, e| ring.lock().map(|rb| rb.slice_ms(b, e, 60)).unwrap_or_default(),
+        |pcm| {
+            speaker_embed::embed(pcm).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                None
+            })
+        },
+    )
+}
+
+/// 声音无法判断、或未录声纹且拿不准时，用提问/自述语义校准。已录声纹的判定以声音为准。
+fn apply_semantic_cue(text: &str, decision: &mut SpeakerDecision) {
+    if decision.confident || decision.source == "voiceprint" {
+        return;
+    }
+    let is_interviewer = [
+        "介绍一下", "讲讲你", "说说你", "你平时", "你觉得", "能接受", "为什么离职", "期望薪资", "有什么想问", "我们这边",
+    ]
+    .iter()
+    .any(|c| text.contains(c))
+        || text.ends_with("吗？")
+        || text.ends_with("呢？");
+    let is_candidate = ["我之前", "我在上家", "我主要负责", "我毕业", "我目前"]
+        .iter()
+        .any(|c| text.starts_with(c));
+    if is_interviewer != is_candidate {
+        decision.role = if is_interviewer { "interviewer" } else { "candidate" }.to_string();
+        decision.source = "semantic".to_string();
+    }
+}
+
 impl AsrManager {
     /// 启动单麦声纹（mode = "single"）或线上双轨（mode = "dual"）实时转写
     pub async fn start_mode(
@@ -195,6 +290,11 @@ impl AsrManager {
         } else {
             vec![("single", true)]
         };
+
+        if mode != "dual" {
+            // 模型加载约 1 秒，提前在后台做好
+            tokio::task::spawn_blocking(speaker_embed::warm_up);
+        }
 
         for (ch, record_file) in channels {
             self.start_channel(app.clone(), cfg, candidate_id, candidate_name, ch, record_file)
@@ -271,7 +371,7 @@ impl AsrManager {
         let ring_clone = ring.clone();
         let vp_clone = self.vp.clone();
         let tb_for_task = track_b.clone();
-        let threshold = cfg.vp_threshold;
+        let threshold = cfg.speaker_threshold;
         let ch_name = channel.to_string();
         let app_clone = app.clone();
         let cand_id = candidate_id.to_string();
@@ -279,9 +379,10 @@ impl AsrManager {
         // 后台连接循环：支持握手缓冲 + 断线自动重连（最多 10 次）+ 时间偏移对齐
         let task_handle = tokio::spawn(async move {
             let mut time_offset_ms: u64 = 0;
-            let mut last_end_ms: u64 = 0;
             let mut retries: u32 = 0;
-            let mut pending: Vec<Vec<u8>> = Vec::new();
+            let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
+            // 已从队列取出的 PCM 字节数，与环形缓冲区的流位置一致
+            let mut received_bytes: usize = 0;
 
             while !closing_clone.load(Ordering::Relaxed) && retries <= 10 {
                 let ws_url = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
@@ -360,10 +461,11 @@ impl AsrManager {
                         maybe_pcm = rx.recv() => {
                             match maybe_pcm {
                                 Some(bytes) if !bytes.is_empty() => {
+                                    received_bytes += bytes.len();
                                     if !started {
-                                        pending.push(bytes);
+                                        pending.push_back(bytes);
                                         if pending.len() > 60 {
-                                            pending.remove(0);
+                                            pending.pop_front();
                                         }
                                     } else if write.send(Message::Binary(bytes.into())).await.is_err() {
                                         break;
@@ -393,6 +495,9 @@ impl AsrManager {
                                         let event = v["header"]["event"].as_str().unwrap_or("");
                                         if event == "task-started" {
                                             started = true;
+                                            // 本次任务的 0 毫秒对应待发送的第一块音频，重连后也要按实际位置对齐
+                                            let queued: usize = pending.iter().map(Vec::len).sum();
+                                            time_offset_ms = ((received_bytes - queued) / 32) as u64;
                                             for buf in pending.drain(..) {
                                                 let _ = write.send(Message::Binary(buf.into())).await;
                                             }
@@ -404,74 +509,54 @@ impl AsrManager {
                                             }
                                             let is_end = sentence["sentence_end"].as_bool().unwrap_or(false);
                                             let ts = Local::now().format("%H:%M:%S").to_string();
-                                            let begin_ms = sentence["begin_time"].as_u64().unwrap_or(0) + time_offset_ms;
-                                            let end_ms = sentence["end_time"].as_u64().unwrap_or(sentence["begin_time"].as_u64().unwrap_or(0) + 400) + time_offset_ms;
-                                            if end_ms > last_end_ms {
-                                                last_end_ms = end_ms;
-                                            }
-
                                             if is_end {
-                                                let (mut role, similarity, mut source, speaker_label) = if ch_name == "interviewer" || ch_name == "candidate" {
-                                                    (ch_name.clone(), 1.0, "dual_track".to_string(), None)
+                                                let words = timed_words(sentence, time_offset_ms);
+                                                let segments = if ch_name == "single" {
+                                                    let (ring, vp) = (ring_clone.clone(), vp_clone.clone());
+                                                    tokio::task::spawn_blocking(move || identify_speakers(&ring, &vp, &words, threshold))
+                                                        .await
+                                                        .unwrap_or_default()
                                                 } else {
-                                                    let pcm_slice = ring_clone
-                                                        .lock()
-                                                        .map(|rb| rb.slice_ms(begin_ms, end_ms, 120))
-                                                        .unwrap_or_default();
-                                                    if let Ok(mut vp) = vp_clone.lock() {
-                                                        let dec = vp.classify(&pcm_slice, threshold);
-                                                        (dec.role, dec.similarity, dec.source, dec.speaker_label)
-                                                    } else {
-                                                        ("candidate".to_string(), 0.0, "fallback".to_string(), None)
-                                                    }
+                                                    Vec::new()
                                                 };
-                                                // 多面试官对 1 候选人场景：声纹未命中或盲聚类置信度偏低时，结合提问/自述语义智能校准
-                                                if source == "fallback" || (source == "cluster" && similarity < 0.62) {
-                                                    let is_interviewer_cue = text.contains("介绍一下")
-                                                        || text.contains("讲讲你")
-                                                        || text.contains("说说你")
-                                                        || text.contains("你平时")
-                                                        || text.contains("你觉得")
-                                                        || text.contains("能接受")
-                                                        || text.contains("为什么离职")
-                                                        || text.contains("期望薪资")
-                                                        || text.contains("有什么想问")
-                                                        || text.contains("我们这边")
-                                                        || text.ends_with("吗？")
-                                                        || text.ends_with("呢？");
-                                                    let is_candidate_cue = text.starts_with("我之前")
-                                                        || text.starts_with("我在上家")
-                                                        || text.starts_with("我主要负责")
-                                                        || text.starts_with("我毕业")
-                                                        || text.starts_with("我目前");
-                                                    if is_interviewer_cue && !is_candidate_cue {
-                                                        role = "interviewer".to_string();
-                                                        source = "semantic".to_string();
-                                                    } else if is_candidate_cue && !is_interviewer_cue {
-                                                        role = "candidate".to_string();
-                                                        source = "semantic".to_string();
+                                                let segments = if segments.is_empty() {
+                                                    let dual = ch_name != "single";
+                                                    vec![SpeakerSegment {
+                                                        text: text.to_string(),
+                                                        decision: SpeakerDecision {
+                                                            role: if dual { ch_name.clone() } else { "candidate".to_string() },
+                                                            similarity: if dual { 1.0 } else { 0.0 },
+                                                            source: if dual { "dual_track" } else { "fallback" }.to_string(),
+                                                            speaker_label: None,
+                                                            confident: dual,
+                                                        },
+                                                    }]
+                                                } else {
+                                                    segments
+                                                };
+                                                for SpeakerSegment { text, mut decision } in segments {
+                                                    apply_semantic_cue(&text, &mut decision);
+                                                    if let Some(tb_arc) = &tb_for_task {
+                                                        if let Ok(mut tb) = tb_arc.lock() {
+                                                            let role_cn = if decision.role == "interviewer" {
+                                                                decision.speaker_label.as_deref().unwrap_or("面试官")
+                                                            } else {
+                                                                "候选人"
+                                                            };
+                                                            tb.asr_lines.push(format!("[{ts}] {role_cn}: {text}"));
+                                                        }
                                                     }
+                                                    let _ = app_clone.emit("asr-final", AsrEventPayload {
+                                                        candidate_id: cand_id.clone(),
+                                                        channel: ch_name.clone(),
+                                                        role: decision.role,
+                                                        similarity: decision.similarity,
+                                                        source: decision.source,
+                                                        text,
+                                                        ts: ts.clone(),
+                                                        speaker_label: decision.speaker_label,
+                                                    });
                                                 }
-                                                if let Some(tb_arc) = &tb_for_task {
-                                                    if let Ok(mut tb) = tb_arc.lock() {
-                                                        let role_cn = if role == "interviewer" {
-                                                            speaker_label.as_deref().unwrap_or("面试官")
-                                                        } else {
-                                                            "候选人"
-                                                        };
-                                                        tb.asr_lines.push(format!("[{}] {}: {}", ts, role_cn, text));
-                                                    }
-                                                }
-                                                let _ = app_clone.emit("asr-final", AsrEventPayload {
-                                                    candidate_id: cand_id.clone(),
-                                                    channel: ch_name.clone(),
-                                                    role,
-                                                    similarity,
-                                                    source,
-                                                    text: text.to_string(),
-                                                    ts,
-                                                    speaker_label,
-                                                });
                                             } else {
                                                 let preview_role = if ch_name == "interviewer" { "interviewer" } else { "candidate" };
                                                 let _ = app_clone.emit("asr-partial", AsrEventPayload {
@@ -507,7 +592,6 @@ impl AsrManager {
                 if fatal_err || closing_clone.load(Ordering::Relaxed) {
                     break;
                 }
-                time_offset_ms = last_end_ms;
                 retries += 1;
                 sleep(Duration::from_millis(900)).await;
             }
@@ -740,4 +824,32 @@ pub async fn test_asr_connection(cfg: &AppConfig) -> Result<String, String> {
     let _ = write.send(Message::Text(finish.to_string().into())).await;
     let _ = write.close().await;
     wait_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_words_keep_punctuation_spaces_and_offset() {
+        let s = json!({"text": "用 Spring Boot，对吧？", "begin_time": 100, "end_time": null, "words": [
+            {"begin_time": 100, "end_time": 300, "text": "用", "punctuation": ""},
+            {"begin_time": 300, "end_time": 600, "text": "Spring", "punctuation": ""},
+            {"begin_time": 600, "end_time": 900, "text": "Boot", "punctuation": "，"},
+            {"begin_time": 900, "end_time": 1300, "text": "对吧", "punctuation": "？"}]});
+        let w = timed_words(&s, 5000);
+        let texts: Vec<_> = w.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["用 ", "Spring ", "Boot，", "对吧？"]);
+        assert_eq!((w[0].begin_ms, w[3].end_ms), (5100, 6300));
+    }
+
+    #[test]
+    fn unalignable_words_keep_whole_sentence() {
+        let s = json!({"text": "一共2023年", "begin_time": 0, "end_time": null, "words": [
+            {"begin_time": 0, "end_time": 200, "text": "一共"},
+            {"begin_time": 200, "end_time": 1500, "text": "二零二三年"}]});
+        let w = timed_words(&s, 0);
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].text.as_str(), w[0].end_ms), ("一共2023年", 1500));
+    }
 }

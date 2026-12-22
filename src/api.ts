@@ -68,7 +68,7 @@ export async function loadConfig(): Promise<AppConfig> {
     openai_model: "gpt-4o-mini",
     dashscope_api_key: "",
     dashscope_asr_model: "paraformer-realtime-v2",
-    vp_threshold: 0.72,
+    speaker_threshold: 0.4,
     auto_analyze_interval_sec: 15,
     audio_chunk_sec: 90,
     audio_analysis_enabled: true,

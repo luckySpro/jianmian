@@ -20,7 +20,8 @@ pub struct AppConfig {
     pub dashscope_api_key: String,
     pub dashscope_asr_model: String,
     /// 声纹与双通道调度参数
-    pub vp_threshold: f32,
+    /// 面试官声纹判定线。换用 CAM++ 模型后分数尺度变了，旧字段 vp_threshold 不再读取
+    pub speaker_threshold: f32,
     pub auto_analyze_interval_sec: u32,
     pub audio_chunk_sec: u32,
     pub audio_analysis_enabled: bool,
@@ -92,7 +93,7 @@ impl Default for AppConfig {
             openai_model: "gpt-4o-mini".to_string(),
             dashscope_api_key: String::new(),
             dashscope_asr_model: "paraformer-realtime-v2".to_string(),
-            vp_threshold: 0.72,
+            speaker_threshold: 0.40,
             auto_analyze_interval_sec: 15,
             audio_chunk_sec: 90,
             audio_analysis_enabled: true,
@@ -138,8 +139,8 @@ pub fn save_config(mut cfg: AppConfig) -> Result<AppConfig, String> {
     if cfg.text_model.trim().is_empty() {
         return Err("Track A 文字分析模型不能为空".to_string());
     }
-    if !(0.20..=0.95).contains(&cfg.vp_threshold) {
-        return Err("声纹阈值需在 0.20 ~ 0.95 之间".to_string());
+    if !(0.20..=0.70).contains(&cfg.speaker_threshold) {
+        return Err("声纹阈值需在 0.20 ~ 0.70 之间".to_string());
     }
     cfg.auto_analyze_interval_sec = cfg.auto_analyze_interval_sec.clamp(8, 120);
     cfg.audio_chunk_sec = cfg.audio_chunk_sec.clamp(30, 300);

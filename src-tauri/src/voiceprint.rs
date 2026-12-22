@@ -1,16 +1,22 @@
+use crate::speaker_embed::{self, EMBED_DIM};
 use crate::storage::{app_data_dir, atomic_write_json, read_json};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::f32::consts::PI;
+use std::ops::Range;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-const SAMPLE_RATE: f32 = 16000.0;
-const FRAME_LEN: usize = 400; // 25ms @ 16kHz
-const HOP_LEN: usize = 160;   // 10ms @ 16kHz
-const NUM_BANDS: usize = 24;
-const EMBED_DIM: usize = NUM_BANDS * 2 + 4; // log-mel bands mean+std + zcr/centroid/energy/flatness
+/// 人声越短分数越低：2 秒以上用完整阈值，越短越放宽，最多放宽这么多
+const SHORT_RELIEF: f32 = 0.08;
+/// 与判定线的差距小于此值视为拿不准，需要参考本场候选人声音和前后句
+const UNSURE_MARGIN: f32 = 0.10;
+/// 短于此时长的分句并入相邻分句后再识别
+const MIN_CLAUSE_MS: u64 = 900;
+/// 没有标点和停顿的长句，超过此时长也要切开检查
+const MAX_CLAUSE_MS: u64 = 4000;
+/// 字间停顿达到此时长即可作为切分点
+const PAUSE_MS: u64 = 250;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceprintProfile {
@@ -25,14 +31,48 @@ pub struct VoiceprintSummary {
     pub id: String,
     pub label: String,
     pub created_at: String,
+    /// 旧版算法录入的声纹，无法与新模型比对，需要重新录入
+    pub outdated: bool,
 }
 
-#[derive(Debug, Clone)]
+impl VoiceprintProfile {
+    fn is_outdated(&self) -> bool {
+        self.embedding.len() != EMBED_DIM
+    }
+
+    fn summary(&self) -> VoiceprintSummary {
+        VoiceprintSummary {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            created_at: self.created_at.clone(),
+            outdated: self.is_outdated(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpeakerDecision {
     pub role: String,               // "interviewer" | "candidate"
     pub similarity: f32,            // 0.0 ~ 1.0
     pub source: String,             // "voiceprint" | "cluster" | "fallback"
     pub speaker_label: Option<String>,
+    /// 分数离判定线足够远
+    pub confident: bool,
+}
+
+/// 带流绝对时间的字/词，text 含其后的标点
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedWord {
+    pub begin_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+/// 一句转写按说话人切开后的一段
+#[derive(Debug, Clone)]
+pub struct SpeakerSegment {
+    pub text: String,
+    pub decision: SpeakerDecision,
 }
 
 /// 滚动 16kHz mono i16 PCM 环形缓冲区，按流绝对毫秒偏移切片
@@ -99,149 +139,38 @@ pub fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
     (dot / (na * nb)).clamp(-1.0, 1.0)
 }
 
-fn hz_to_mel(hz: f32) -> f32 {
-    2595.0 * (1.0 + hz / 700.0).log10()
-}
-
-fn mel_to_hz(mel: f32) -> f32 {
-    700.0 * (10.0_f32.powf(mel / 2595.0) - 1.0)
-}
-
-/// 纯 Rust 轻量声纹嵌入：跳过静音帧，提取 24 维 Mel 滤波器组对数能量均值/标准差 + 过零率/谱质心/平坦度
-pub fn extract_embedding(pcm: &[i16]) -> Option<Vec<f32>> {
-    if pcm.len() < 1600 * 3 {
-        // 少于 0.3s 的短促语气词不做声纹判断
-        return None;
-    }
-
-    // 预加重 + 归一化
-    let mut sig = Vec::with_capacity(pcm.len());
-    let mut prev = 0.0f32;
-    for &s in pcm {
-        let cur = s as f32 / 32768.0;
-        sig.push(cur - 0.97 * prev);
-        prev = cur;
-    }
-
-    // 计算全局能量阈值做简易 VAD（去除静音帧）
-    let mut frame_energies = Vec::new();
-    let mut pos = 0;
-    while pos + FRAME_LEN <= sig.len() {
-        let e: f32 = sig[pos..pos + FRAME_LEN].iter().map(|x| x * x).sum::<f32>() / FRAME_LEN as f32;
-        frame_energies.push(e);
-        pos += HOP_LEN;
-    }
-    if frame_energies.is_empty() {
-        return None;
-    }
-    let mean_e = frame_energies.iter().sum::<f32>() / frame_energies.len() as f32;
-    let vad_thresh = (mean_e * 0.12).max(1e-6);
-
-    // 24 个 Mel 中心频率（80Hz ~ 7200Hz）
-    let mel_min = hz_to_mel(80.0);
-    let mel_max = hz_to_mel(7200.0);
-    let mut center_freqs = [0.0f32; NUM_BANDS];
-    for (i, cf) in center_freqs.iter_mut().enumerate() {
-        let m = mel_min + (mel_max - mel_min) * (i as f32 + 1.0) / (NUM_BANDS as f32 + 1.0);
-        *cf = mel_to_hz(m);
-    }
-
-    // Goertzel 近似计算各 Mel 中心频带能量（纯 Rust 无外部 FFT 依赖且极快）
-    let mut coeffs = [0.0f32; NUM_BANDS];
-    for i in 0..NUM_BANDS {
-        let k = (0.5 + (FRAME_LEN as f32 * center_freqs[i]) / SAMPLE_RATE).floor();
-        let omega = (2.0 * PI * k) / FRAME_LEN as f32;
-        coeffs[i] = 2.0 * omega.cos();
-    }
-
-    let mut band_sum = [0.0f32; NUM_BANDS];
-    let mut band_sq = [0.0f32; NUM_BANDS];
-    let mut zcr_sum = 0.0f32;
-    let mut centroid_sum = 0.0f32;
-    let mut flat_sum = 0.0f32;
-    let mut active_frames = 0usize;
-
-    for (fi, &e) in frame_energies.iter().enumerate() {
-        if e < vad_thresh {
-            continue;
-        }
-        let start = fi * HOP_LEN;
-        let frame = &sig[start..start + FRAME_LEN];
-
-        // 过零率
-        let mut zc = 0usize;
-        for i in 1..FRAME_LEN {
-            if (frame[i] >= 0.0) != (frame[i - 1] >= 0.0) {
-                zc += 1;
-            }
-        }
-        zcr_sum += zc as f32 / FRAME_LEN as f32;
-
-        // Mel 频带能量
-        let mut weighted_f = 0.0f32;
-        let mut total_p = 1e-9f32;
-        let mut log_p_sum = 0.0f32;
-        for b in 0..NUM_BANDS {
-            let mut s1 = 0.0f32;
-            let mut s2 = 0.0f32;
-            let c = coeffs[b];
-            for (n, &x) in frame.iter().enumerate() {
-                let win = 0.54 - 0.46 * (2.0 * PI * n as f32 / (FRAME_LEN as f32 - 1.0)).cos();
-                let s0 = x * win + c * s1 - s2;
-                s2 = s1;
-                s1 = s0;
-            }
-            let power = (s1 * s1 + s2 * s2 - c * s1 * s2).max(1e-10);
-            let log_e = power.ln();
-            band_sum[b] += log_e;
-            band_sq[b] += log_e * log_e;
-            weighted_f += power * center_freqs[b];
-            total_p += power;
-            log_p_sum += log_e;
-        }
-        centroid_sum += (weighted_f / total_p) / 4000.0;
-        let geom = (log_p_sum / NUM_BANDS as f32).exp();
-        let arith = total_p / NUM_BANDS as f32;
-        flat_sum += (geom / arith.max(1e-10)).clamp(0.0, 1.0);
-        active_frames += 1;
-    }
-
-    if active_frames < 8 {
-        return None;
-    }
-    let nf = active_frames as f32;
-    let mut emb = Vec::with_capacity(EMBED_DIM);
-    // CMVN（去均值）削弱麦克风音量与信道增益影响
-    let mut means = [0.0f32; NUM_BANDS];
-    let mut grand_mean = 0.0f32;
-    for b in 0..NUM_BANDS {
-        means[b] = band_sum[b] / nf;
-        grand_mean += means[b];
-    }
-    grand_mean /= NUM_BANDS as f32;
-
-    for b in 0..NUM_BANDS {
-        let m = means[b];
-        let var = (band_sq[b] / nf - m * m).max(0.0);
-        emb.push(m - grand_mean);
-        emb.push(var.sqrt());
-    }
-    emb.push((zcr_sum / nf) * 4.0);
-    emb.push((centroid_sum / nf) * 2.0);
-    emb.push((flat_sum / nf) * 2.0);
-    emb.push((mean_e.sqrt().ln() + 6.0) * 0.15);
-
-    Some(l2_normalize(emb))
-}
-
 #[derive(Default)]
 pub struct VoiceprintManager {
-    /// 无声纹时的在线双质心盲聚类状态
-    c1: Option<Vec<f32>>,
-    c1_count: usize,
-    c2: Option<Vec<f32>>,
-    c2_count: usize,
-    last_role: String,
+    /// 未录声纹时，把本场第一个说话人当作面试官
+    interviewer: Option<Centroid>,
+    /// 本场候选人的声音，由明确不是面试官的语音积累而成
+    candidate: Option<Centroid>,
+}
+
+struct Centroid {
+    vec: Vec<f32>,
+    count: usize,
+}
+
+impl Centroid {
+    fn add(slot: &mut Option<Self>, sample: &[f32]) {
+        match slot {
+            None => {
+                *slot = Some(Self {
+                    vec: sample.to_vec(),
+                    count: 1,
+                })
+            }
+            Some(c) => {
+                let w = 1.0 / (c.count as f32 + 1.0).min(12.0);
+                for (v, &s) in c.vec.iter_mut().zip(sample) {
+                    *v = *v * (1.0 - w) + s * w;
+                }
+                c.vec = l2_normalize(std::mem::take(&mut c.vec));
+                c.count += 1;
+            }
+        }
+    }
 }
 
 fn vp_path() -> Result<PathBuf, String> {
@@ -254,12 +183,8 @@ pub fn load_profiles() -> Result<Vec<VoiceprintProfile>, String> {
 
 pub fn list_summaries() -> Result<Vec<VoiceprintSummary>, String> {
     Ok(load_profiles()?
-        .into_iter()
-        .map(|p| VoiceprintSummary {
-            id: p.id,
-            label: p.label,
-            created_at: p.created_at,
-        })
+        .iter()
+        .map(VoiceprintProfile::summary)
         .collect())
 }
 
@@ -268,7 +193,7 @@ pub fn enroll_from_pcm(label: &str, pcm_le_bytes: &[u8]) -> Result<VoiceprintSum
     for &chunk in pcm_le_bytes.as_chunks::<2>().0 {
         pcm.push(i16::from_le_bytes(chunk));
     }
-    let emb = extract_embedding(&pcm)
+    let emb = speaker_embed::embed(&pcm)?
         .ok_or_else(|| "录音有效人声过短或过轻，请贴近麦克风朗读 3~5 秒".to_string())?;
 
     let mut list = load_profiles()?;
@@ -282,11 +207,7 @@ pub fn enroll_from_pcm(label: &str, pcm_le_bytes: &[u8]) -> Result<VoiceprintSum
         created_at: Local::now().format("%m-%d %H:%M").to_string(),
         embedding: emb,
     };
-    let summary = VoiceprintSummary {
-        id: profile.id.clone(),
-        label: profile.label.clone(),
-        created_at: profile.created_at.clone(),
-    };
+    let summary = profile.summary();
     list.push(profile);
     atomic_write_json(&vp_path()?, &list)?;
     Ok(summary)
@@ -321,131 +242,218 @@ pub fn rename_profile(id: &str, new_label: &str) -> Result<Vec<VoiceprintSummary
     list_summaries()
 }
 
-fn update_centroid(centroid: &mut Vec<f32>, count: usize, sample: &[f32]) {
-    let w = 1.0 / (count as f32 + 1.0).min(12.0);
-    for (c, &s) in centroid.iter_mut().zip(sample.iter()) {
-        *c = *c * (1.0 - w) + s * w;
+fn ends_clause(text: &str) -> bool {
+    text.trim_end()
+        .ends_with(['。', '？', '！', '，', '；', '?', '!', ',', ';'])
+}
+
+/// 把一句话切成适合单独识别声纹的分句，返回 words 的下标区间。
+/// 换人说话几乎总伴随标点或停顿，所以只在这些位置切。
+fn split_clauses(words: &[TimedWord]) -> Vec<Range<usize>> {
+    let span = |r: &Range<usize>| words[r.end - 1].end_ms.saturating_sub(words[r.start].begin_ms);
+    let gap = |i: usize| words[i].begin_ms.saturating_sub(words[i - 1].end_ms);
+
+    let mut raw: Vec<Range<usize>> = Vec::new();
+    let mut start = 0;
+    for i in 1..=words.len() {
+        if i == words.len() || ends_clause(&words[i - 1].text) || gap(i) >= PAUSE_MS {
+            raw.push(start..i);
+            start = i;
+        }
     }
-    *centroid = l2_normalize(centroid.clone());
+
+    // 过长的分句从中间三分之一里停顿最大的字间切开
+    let mut clauses: Vec<Range<usize>> = Vec::new();
+    raw.reverse();
+    while let Some(r) = raw.pop() {
+        let len = r.len();
+        if span(&r) > MAX_CLAUSE_MS && len >= 6 {
+            let cut = (r.start + len / 3..=r.start + len * 2 / 3)
+                .max_by_key(|&i| gap(i))
+                .unwrap_or(r.start + len / 2);
+            raw.push(cut..r.end);
+            raw.push(r.start..cut);
+        } else {
+            clauses.push(r);
+        }
+    }
+
+    // 过短的分句并入停顿更小的一侧
+    while clauses.len() > 1 {
+        let Some(i) = clauses.iter().position(|r| span(r) < MIN_CLAUSE_MS) else {
+            break;
+        };
+        let join_prev = i + 1 == clauses.len()
+            || (i > 0 && gap(clauses[i].start) <= gap(clauses[i + 1].start));
+        let left = if join_prev { i - 1 } else { i };
+        clauses[left].end = clauses[left + 1].end;
+        clauses.remove(left + 1);
+    }
+    clauses
+}
+
+#[derive(Clone)]
+struct Scored {
+    range: Range<usize>,
+    dur_ms: u64,
+    emb: Vec<f32>,
+    /// None = 候选人，Some(i) = 第 i 个面试官声纹
+    who: Option<usize>,
+    similarity: f32,
+    /// 正数偏向面试官，负数偏向候选人
+    margin: f32,
 }
 
 impl VoiceprintManager {
     pub fn reset_session(&mut self) {
-        self.c1 = None;
-        self.c1_count = 0;
-        self.c2 = None;
-        self.c2_count = 0;
-        self.last_role.clear();
+        *self = Self::default();
     }
 
-    /// 对单麦切出的单句 PCM 做说话人判定（优先匹配已录入面试官声纹，否则在线双质心盲聚类）
-    pub fn classify(&mut self, pcm: &[i16], threshold: f32) -> SpeakerDecision {
-        let fallback_role = if self.last_role.is_empty() {
-            "candidate".to_string()
-        } else {
-            self.last_role.clone()
-        };
-
-        let Some(emb) = extract_embedding(pcm) else {
-            return SpeakerDecision {
-                role: fallback_role,
-                similarity: 0.0,
-                source: "fallback".to_string(),
-                speaker_label: None,
-            };
-        };
-
-        // 1. 若已录入面试官声纹（支持多位面试官），优先直接比对余弦相似度并记录匹配姓名
-        if let Ok(profiles) = load_profiles() {
-            if !profiles.is_empty() {
-                let mut best_sim = 0.0f32;
-                let mut best_label: Option<String> = None;
-                for p in &profiles {
-                    let sim = cosine_sim(&emb, &p.embedding);
-                    if sim > best_sim {
-                        best_sim = sim;
-                        best_label = Some(p.label.clone());
-                    }
-                }
-                let (role, matched_label) = if best_sim >= threshold {
-                    ("interviewer".to_string(), best_label)
-                } else {
-                    ("candidate".to_string(), None)
-                };
-                self.last_role = role.clone();
-                return SpeakerDecision {
-                    role,
-                    similarity: best_sim.max(0.0),
-                    source: "voiceprint".to_string(),
-                    speaker_label: matched_label,
-                };
+    fn score(&self, refs: &[&[f32]], threshold: f32, item: &mut Scored) {
+        let (idx, best) = refs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, cosine_sim(&item.emb, r)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((0, 0.0));
+        let relief = SHORT_RELIEF * (1.0 - item.dur_ms as f32 / 2000.0).max(0.0);
+        let mut margin = best - (threshold - relief);
+        // 拿不准时，看它更像面试官还是更像本场候选人
+        if margin.abs() < UNSURE_MARGIN {
+            if let Some(c) = &self.candidate {
+                margin = best - cosine_sim(&item.emb, &c.vec);
             }
         }
+        item.similarity = best.max(0.0);
+        item.margin = margin;
+        item.who = (margin >= 0.0).then_some(idx);
+    }
 
-        // 2. 未录声纹时：在线双质心盲聚类（c1 = 面试官，c2 = 候选人）
-        let split_thresh = (threshold + 0.12).clamp(0.55, 0.88);
-        match (&mut self.c1, &mut self.c2) {
-            (None, _) => {
-                self.c1 = Some(emb);
-                self.c1_count = 1;
-                self.last_role = "interviewer".to_string();
-                SpeakerDecision {
-                    role: "interviewer".to_string(),
-                    similarity: 1.0,
-                    source: "cluster".to_string(),
+    /// 合并相邻的同一说话人，并用合并后的声纹重新打分
+    fn merge(&self, refs: &[&[f32]], threshold: f32, items: Vec<Scored>) -> Vec<Scored> {
+        let mut out: Vec<Scored> = Vec::new();
+        for it in items {
+            match out.last_mut() {
+                Some(prev) if prev.who == it.who => {
+                    let (a, b) = (prev.dur_ms as f32, it.dur_ms as f32);
+                    let sum = prev.emb.iter().zip(&it.emb).map(|(x, y)| x * a + y * b);
+                    prev.emb = l2_normalize(sum.collect());
+                    prev.dur_ms += it.dur_ms;
+                    prev.range.end = it.range.end;
+                    self.score(refs, threshold, prev);
+                }
+                _ => out.push(it),
+            }
+        }
+        out
+    }
+
+    /// 把一句转写按说话人切段。已录声纹时，匹配上的是面试官，匹配不上的一律是候选人；
+    /// 未录声纹时，以本场第一个说话人为面试官做区分。
+    /// `slice(begin_ms, end_ms)` 返回对应时间段的 PCM。
+    pub fn identify(
+        &mut self,
+        words: &[TimedWord],
+        profiles: &[VoiceprintProfile],
+        threshold: f32,
+        slice: impl Fn(u64, u64) -> Vec<i16>,
+        embed: impl Fn(&[i16]) -> Option<Vec<f32>>,
+    ) -> Vec<SpeakerSegment> {
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let join = |r: &Range<usize>| -> String {
+            words[r.clone()].iter().map(|w| w.text.as_str()).collect::<String>().trim().to_string()
+        };
+        let profiles: Vec<&VoiceprintProfile> = profiles.iter().filter(|p| !p.is_outdated()).collect();
+        let enrolled = !profiles.is_empty();
+
+        // 人声不足以识别的分句先并入前一段（开头的并入后一段）
+        let mut items: Vec<Scored> = Vec::new();
+        let mut head = 0;
+        for range in split_clauses(words) {
+            let (b, e) = (words[range.start].begin_ms, words[range.end - 1].end_ms);
+            match (embed(&slice(b, e)), items.last_mut()) {
+                (Some(emb), _) => items.push(Scored {
+                    range: std::mem::replace(&mut head, range.end)..range.end,
+                    dur_ms: e.saturating_sub(b).max(1),
+                    emb,
+                    who: None,
+                    similarity: 0.0,
+                    margin: 0.0,
+                }),
+                (None, Some(prev)) => {
+                    prev.range.end = range.end;
+                    head = range.end;
+                }
+                (None, None) => {}
+            }
+        }
+        if items.is_empty() {
+            return vec![SpeakerSegment {
+                text: join(&(0..words.len())),
+                decision: SpeakerDecision {
+                    role: "candidate".to_string(),
+                    similarity: 0.0,
+                    source: "fallback".to_string(),
                     speaker_label: None,
-                }
-            }
-            (Some(c1), None) => {
-                let s1 = cosine_sim(&emb, c1);
-                if s1 >= split_thresh {
-                    update_centroid(c1, self.c1_count, &emb);
-                    self.c1_count += 1;
-                    self.last_role = "interviewer".to_string();
-                    SpeakerDecision {
-                        role: "interviewer".to_string(),
-                        similarity: s1,
-                        source: "cluster".to_string(),
-                        speaker_label: None,
-                    }
-                } else {
-                    self.c2 = Some(emb);
-                    self.c2_count = 1;
-                    self.last_role = "candidate".to_string();
-                    SpeakerDecision {
-                        role: "candidate".to_string(),
-                        similarity: 1.0 - s1,
-                        source: "cluster".to_string(),
-                        speaker_label: None,
-                    }
-                }
-            }
-            (Some(c1), Some(c2)) => {
-                let s1 = cosine_sim(&emb, c1);
-                let s2 = cosine_sim(&emb, c2);
-                if s1 >= s2 {
-                    update_centroid(c1, self.c1_count, &emb);
-                    self.c1_count += 1;
-                    self.last_role = "interviewer".to_string();
-                    SpeakerDecision {
-                        role: "interviewer".to_string(),
-                        similarity: s1,
-                        source: "cluster".to_string(),
-                        speaker_label: None,
-                    }
-                } else {
-                    update_centroid(c2, self.c2_count, &emb);
-                    self.c2_count += 1;
-                    self.last_role = "candidate".to_string();
-                    SpeakerDecision {
-                        role: "candidate".to_string(),
-                        similarity: s2,
-                        source: "cluster".to_string(),
-                        speaker_label: None,
-                    }
-                }
+                    confident: false,
+                },
+            }];
+        }
+
+        let first_voice = !enrolled && self.interviewer.is_none();
+        if first_voice {
+            Centroid::add(&mut self.interviewer, &items[0].emb);
+        }
+        let session_ref = self.interviewer.as_ref().map(|c| c.vec.clone());
+        let refs: Vec<&[f32]> = if enrolled {
+            profiles.iter().map(|p| p.embedding.as_slice()).collect()
+        } else {
+            session_ref.iter().map(Vec::as_slice).collect()
+        };
+
+        for it in &mut items {
+            self.score(&refs, threshold, it);
+        }
+        // 拿不准的分句，如果前后是同一个人，就跟随前后
+        for i in 1..items.len().saturating_sub(1) {
+            let around = items[i - 1].who;
+            if around == items[i + 1].who && items[i].margin.abs() < UNSURE_MARGIN {
+                items[i].who = around;
             }
         }
+        // 合并后重新打分可能改判，直到稳定
+        loop {
+            let before = items.len();
+            items = self.merge(&refs, threshold, items);
+            if items.len() == before {
+                break;
+            }
+        }
+
+        for it in &items {
+            if it.margin <= -UNSURE_MARGIN && it.dur_ms >= 1500 {
+                Centroid::add(&mut self.candidate, &it.emb);
+            } else if !enrolled && !first_voice && it.margin >= UNSURE_MARGIN {
+                Centroid::add(&mut self.interviewer, &it.emb);
+            }
+        }
+
+        items
+            .iter()
+            .map(|it| SpeakerSegment {
+                text: join(&it.range),
+                decision: SpeakerDecision {
+                    role: if it.who.is_some() { "interviewer" } else { "candidate" }.to_string(),
+                    similarity: it.similarity,
+                    source: if enrolled { "voiceprint" } else { "cluster" }.to_string(),
+                    speaker_label: it.who.filter(|_| enrolled).map(|i| profiles[i].label.clone()),
+                    confident: it.margin.abs() >= UNSURE_MARGIN && !first_voice,
+                },
+            })
+            .filter(|s| !s.text.is_empty())
+            .collect()
     }
 }
 
@@ -453,15 +461,64 @@ impl VoiceprintManager {
 mod tests {
     use super::*;
 
-    fn synth_tone(freq: f32, secs: f32) -> Vec<i16> {
-        let n = (SAMPLE_RATE * secs) as usize;
-        (0..n)
-            .map(|i| {
-                let t = i as f32 / SAMPLE_RATE;
-                let v = 0.5 * (2.0 * PI * freq * t).sin() + 0.25 * (2.0 * PI * freq * 2.0 * t).sin();
-                (v * 20000.0) as i16
-            })
-            .collect()
+    const A: usize = 0; // 已录面试官
+    const B: usize = 1; // 候选人
+    const C: usize = 2; // 第二位面试官
+
+    fn voice(who: usize) -> Vec<f32> {
+        let mut v = vec![0.0; EMBED_DIM];
+        v[who] = 1.0;
+        v
+    }
+
+    fn profile(label: &str, embedding: Vec<f32>) -> VoiceprintProfile {
+        VoiceprintProfile {
+            id: label.to_string(),
+            label: label.to_string(),
+            created_at: String::new(),
+            embedding,
+        }
+    }
+
+    /// 每字 200ms 连续排列；`turns` 为（说话人, 文本）
+    fn script(turns: &[(usize, &str)]) -> (Vec<TimedWord>, Vec<(u64, usize)>) {
+        let mut words: Vec<TimedWord> = Vec::new();
+        let mut ends = Vec::new();
+        let mut t = 0;
+        for (who, text) in turns {
+            for ch in text.chars() {
+                if ends_clause(&ch.to_string()) {
+                    words.last_mut().unwrap().text.push(ch);
+                } else {
+                    words.push(TimedWord { begin_ms: t, end_ms: t + 200, text: ch.to_string() });
+                    t += 200;
+                }
+            }
+            ends.push((t, *who));
+        }
+        (words, ends)
+    }
+
+    /// 用“中点时刻是谁在说话”代替真实音频和模型
+    fn run(vp: &mut VoiceprintManager, turns: &[(usize, &str)], profiles: &[VoiceprintProfile]) -> Vec<(String, String)> {
+        let (words, ends) = script(turns);
+        vp.identify(
+            &words,
+            profiles,
+            0.40,
+            |b, e| vec![((b + e) / 2 / 10) as i16],
+            |pcm| {
+                let mid = pcm[0] as u64 * 10;
+                ends.iter().find(|(end, _)| mid < *end).map(|(_, who)| voice(*who))
+            },
+        )
+        .into_iter()
+        .map(|s| (s.decision.speaker_label.unwrap_or(s.decision.role), s.text))
+        .collect()
+    }
+
+    fn pair(a: &str, b: &str) -> (String, String) {
+        (a.to_string(), b.to_string())
     }
 
     #[test]
@@ -474,10 +531,64 @@ mod tests {
     }
 
     #[test]
-    fn embedding_separates_distinct_pitches() {
-        let low_a = extract_embedding(&synth_tone(140.0, 1.0)).unwrap();
-        let low_b = extract_embedding(&synth_tone(145.0, 1.0)).unwrap();
-        let high = extract_embedding(&synth_tone(380.0, 1.0)).unwrap();
-        assert!(cosine_sim(&low_a, &low_b) > cosine_sim(&low_a, &high));
+    fn question_and_answer_in_one_sentence_are_split() {
+        let got = run(
+            &mut VoiceprintManager::default(),
+            &[(A, "请介绍一下你的项目，主要负责什么？"), (B, "我之前负责支付系统，带三个人。")],
+            &[profile("王总", voice(A))],
+        );
+        assert_eq!(
+            got,
+            [pair("王总", "请介绍一下你的项目，主要负责什么？"), pair("candidate", "我之前负责支付系统，带三个人。")]
+        );
+    }
+
+    #[test]
+    fn unmatched_voice_is_candidate_and_interviewers_are_told_apart() {
+        let profiles = [profile("王总", voice(A)), profile("李工", voice(C))];
+        let mut vp = VoiceprintManager::default();
+        assert_eq!(run(&mut vp, &[(B, "我毕业以后一直做后端开发。")], &profiles), [pair("candidate", "我毕业以后一直做后端开发。")]);
+        assert_eq!(run(&mut vp, &[(C, "数据库分库是怎么做的？")], &profiles), [pair("李工", "数据库分库是怎么做的？")]);
+    }
+
+    #[test]
+    fn unsure_voice_is_compared_with_known_candidate() {
+        let profiles = [profile("王总", voice(A))];
+        let mut vp = VoiceprintManager::default();
+        run(&mut vp, &[(B, "我毕业以后一直做后端开发。")], &profiles);
+        let words = script(&[(B, "这个方案后来上线了效果不错。")]).0;
+        // 与面试官 0.45（过线），但与候选人 0.8，应判为候选人
+        let mut mixed = vec![0.0; EMBED_DIM];
+        (mixed[A], mixed[B], mixed[5]) = (0.45, 0.8, 0.3969);
+        let got = vp.identify(&words, &profiles, 0.40, |_, _| vec![], |_| Some(mixed.clone()));
+        assert_eq!(got[0].decision.role, "candidate");
+    }
+
+    #[test]
+    fn outdated_profiles_fall_back_to_first_speaker() {
+        let old = [profile("王总", vec![0.1; 52])];
+        assert!(old[0].summary().outdated);
+        let mut vp = VoiceprintManager::default();
+        assert_eq!(run(&mut vp, &[(A, "你好请先做个自我介绍吧。")], &old)[0].0, "interviewer");
+        assert_eq!(run(&mut vp, &[(B, "好的我叫小明做了五年开发。")], &old)[0].0, "candidate");
+        assert_eq!(run(&mut vp, &[(A, "为什么考虑换工作呢你说说？")], &old)[0].0, "interviewer");
+    }
+
+    #[test]
+    fn too_short_to_identify_is_candidate_and_keeps_text() {
+        let (words, _) = script(&[(B, "嗯。")]);
+        let got = VoiceprintManager::default().identify(&words, &[profile("王总", voice(A))], 0.40, |_, _| vec![], |_| None);
+        assert_eq!((got[0].text.as_str(), got[0].decision.source.as_str()), ("嗯。", "fallback"));
+        assert_eq!(got[0].decision.role, "candidate");
+    }
+
+    #[test]
+    fn clauses_cover_all_words_and_long_runs_are_cut() {
+        let (words, _) = script(&[(A, "这是一段完全没有任何标点符号而且说得非常非常长的一句话中间也没有停顿"), (B, "好。")]);
+        let clauses = split_clauses(&words);
+        assert!(clauses.len() >= 2);
+        assert_eq!(clauses[0].start, 0);
+        assert_eq!(clauses.last().unwrap().end, words.len());
+        assert!(clauses.windows(2).all(|w| w[0].end == w[1].start));
     }
 }
