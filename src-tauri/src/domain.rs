@@ -1,5 +1,5 @@
 use crate::cli_detect::find_binary;
-use crate::storage::{app_data_dir, atomic_write_json, read_json_or_default};
+use crate::storage::{app_data_dir, atomic_write_json, daily_snapshot, read_json};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -8,11 +8,17 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rubric {
+    #[serde(default)]
     pub role_title: String,
+    #[serde(default)]
     pub core_goal: String,
+    #[serde(default)]
     pub key_traits: String,
+    #[serde(default)]
     pub pragmatic_bar: String,
+    #[serde(default)]
     pub custom_questions: Vec<String>,
+    #[serde(default)]
     pub extra_notes: String,
 }
 
@@ -179,7 +185,7 @@ fn candidates_path() -> Result<PathBuf, String> {
 }
 
 pub fn load_rubric() -> Result<Rubric, String> {
-    Ok(read_json_or_default(&rubric_path()?))
+    Ok(read_json(&rubric_path()?)?.unwrap_or_default())
 }
 
 pub fn save_rubric(rubric: Rubric) -> Result<Rubric, String> {
@@ -338,12 +344,12 @@ pub fn demo_candidates() -> Vec<Candidate> {
 
 pub fn load_candidates() -> Result<Vec<Candidate>, String> {
     let path = candidates_path()?;
-    if !path.is_file() {
-        let initial = demo_candidates();
-        atomic_write_json(&path, &initial)?;
-        return Ok(initial);
+    if let Some(list) = read_json(&path)? {
+        return Ok(list);
     }
-    Ok(read_json_or_default(&path))
+    let initial = demo_candidates();
+    atomic_write_json(&path, &initial)?;
+    Ok(initial)
 }
 
 pub fn save_candidates(list: &[Candidate]) -> Result<(), String> {
@@ -613,15 +619,16 @@ fn positions_path() -> Result<PathBuf, String> {
 /// 加载岗位树；首次升级时自动迁移旧版 rubric.json + candidates.json，不丢数据
 pub fn load_positions() -> Result<Vec<Position>, String> {
     let path = positions_path()?;
-    if path.is_file() {
-        let list: Vec<Position> = read_json_or_default(&path);
+    if let Some(list) = read_json::<Vec<Position>>(&path)? {
         if !list.is_empty() {
+            daily_snapshot(&path, 7);
             return Ok(list);
         }
     }
 
-    let rubric = load_rubric().unwrap_or_default();
-    let candidates = load_candidates().unwrap_or_else(|_| demo_candidates());
+    // 旧版文件损坏时直接报错，不能用演示数据代替
+    let rubric = load_rubric()?;
+    let candidates = load_candidates()?;
     let initial = vec![Position {
         id: "pos-default".to_string(),
         title: rubric.role_title.clone(),
@@ -946,4 +953,17 @@ pub fn import_audio_for_candidate(
     cand.last_audio_path = dest_str.clone();
     save_positions(&list)?;
     Ok(dest_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rubric_tolerates_missing_fields() {
+        let r: Rubric =
+            serde_json::from_str(r#"{"role_title":"销售","custom_questions":["问题1"]}"#).unwrap();
+        assert_eq!(r.role_title, "销售");
+        assert_eq!(r.key_traits, "");
+    }
 }

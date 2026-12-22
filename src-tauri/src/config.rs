@@ -1,8 +1,9 @@
-use crate::storage::{app_data_dir, atomic_write_json, read_json_or_default};
+use crate::storage::{app_data_dir, atomic_write_json, push_notice, quarantine, read_json};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     /// 主分析引擎："agy" | "claude" | "codex" | "gemini" | "ollama" | "openai_compatible"
     pub analyzer_backend: String,
@@ -120,7 +121,17 @@ fn config_path() -> Result<PathBuf, String> {
 
 pub fn load_config() -> Result<AppConfig, String> {
     let path = config_path()?;
-    Ok(read_json_or_default(&path))
+    match read_json(&path) {
+        Ok(cfg) => Ok(cfg.unwrap_or_default()),
+        Err(_) => {
+            let kept = quarantine(&path)?;
+            push_notice(format!(
+                "设置文件损坏且没有可用备份，已恢复默认设置，API Key 需要重新填写；原文件保留在 {}",
+                kept.display()
+            ));
+            Ok(AppConfig::default())
+        }
+    }
 }
 
 pub fn save_config(mut cfg: AppConfig) -> Result<AppConfig, String> {

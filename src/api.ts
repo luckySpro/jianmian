@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AnalysisResult,
   AppConfig,
@@ -25,6 +25,21 @@ import type {
 } from "./types";
 
 export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+/**
+ * 危险操作确认。必须 await：dialog 插件会把 window.confirm 换成异步版本，
+ * 直接写 `!window.confirm()` 永远不会拦住操作。
+ */
+export async function confirmDanger(message: string): Promise<boolean> {
+  if (!isTauri()) return window.confirm(message);
+  return confirm(message, { title: "请确认", kind: "warning", okLabel: "确定", cancelLabel: "取消" });
+}
+
+/** 取走启动时的数据恢复提示 */
+export async function takeStorageNotices(): Promise<string[]> {
+  if (!isTauri()) return [];
+  return invoke<string[]>("cmd_take_storage_notices");
+}
 
 export async function detectLocalClis(): Promise<CliToolStatus[]> {
   if (isTauri()) {

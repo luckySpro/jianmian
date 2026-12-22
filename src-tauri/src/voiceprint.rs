@@ -1,4 +1,4 @@
-use crate::storage::{app_data_dir, atomic_write_json, read_json_or_default};
+use crate::storage::{app_data_dir, atomic_write_json, read_json};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -249,7 +249,7 @@ fn vp_path() -> Result<PathBuf, String> {
 }
 
 pub fn load_profiles() -> Result<Vec<VoiceprintProfile>, String> {
-    Ok(read_json_or_default(&vp_path()?))
+    Ok(read_json(&vp_path()?)?.unwrap_or_default())
 }
 
 pub fn list_summaries() -> Result<Vec<VoiceprintSummary>, String> {

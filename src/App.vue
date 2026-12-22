@@ -7,6 +7,7 @@ import {
   asrStart,
   asrStop,
   checkAgyAuth,
+  confirmDanger,
   createCandidateInPosition,
   createPosition,
   detectLocalClis,
@@ -37,6 +38,7 @@ import {
   setHudMode,
   subscribeAsrEvents,
   subscribeNativeFileDrop,
+  takeStorageNotices,
   testAsrConnection,
   testEngine,
   vpClear,
@@ -71,7 +73,19 @@ const hudMode = ref(false);
 const listening = ref(false);
 const audioLevel = ref(0);
 const elapsedSec = ref(0);
-const partialText = ref("");
+/** 本场收听绑定的候选人；切换查看对象不影响录音、转写和自动分析的归属 */
+const sessionCandId = ref("");
+const livePartialText = ref("");
+const partialText = computed(() =>
+  sessionCandId.value === currentCand.value?.id ? livePartialText.value : ""
+);
+/** 当前查看的候选人是否就是正在收听的那位 */
+const listeningHere = computed(() => listening.value && sessionCandId.value === currentCand.value?.id);
+let startingListen = false;
+/** 数据读取/保存异常，常驻显示直到恢复 */
+const storageError = ref("");
+const storageNotice = ref("");
+const positionsLoaded = ref(false);
 const audioMode = ref<"single" | "dual">("single");
 const autoAnalyze = ref(true);
 const voiceprints = ref<VoiceprintSummary[]>([]);
@@ -189,8 +203,38 @@ const currentCand = computed(
   () => candidates.value.find((c) => c.id === selectedId.value) ?? candidates.value[0] ?? null
 );
 
+const sessionCand = computed(() => findCandidate(sessionCandId.value));
+
+function findCandidate(id: string): Candidate | null {
+  for (const p of positions.value) {
+    const c = p.candidates.find((x) => x.id === id);
+    if (c) return c;
+  }
+  return null;
+}
+
+function ownerPosition(candId: string): Position | null {
+  return positions.value.find((p) => p.candidates.some((c) => c.id === candId)) ?? null;
+}
+
 async function persistAllPositions() {
-  await savePositions(positions.value);
+  // 读取失败时内存里没有真实数据，此时保存会覆盖用户的原文件
+  if (!positionsLoaded.value) throw new Error("岗位数据未成功读取，已停止保存以保护原文件");
+  try {
+    await savePositions(positions.value);
+    storageError.value = "";
+  } catch (e) {
+    storageError.value = `数据保存失败，最近的改动还没有写入磁盘：${String(e)}`;
+    throw e;
+  }
+}
+
+/** 按岗位红线重建核验清单，同名项保留已有结论 */
+function vetoChecksFor(pos: Position, cand: Candidate) {
+  const old = cand.veto_checks ?? [];
+  return (pos.veto_rules ?? []).map(
+    (name) => old.find((v) => v.name === name) ?? { name, status: "pending", note: "" }
+  );
 }
 
 function syncPosFormTexts(pos: Position) {
@@ -219,9 +263,14 @@ function selectCandidateNode(pos: Position, cand: Candidate) {
     }
   }
   selectedId.value = cand.id;
-  lastAnalyzedUttCount = cand.utterances.length;
-  autoAnalyzeError.value = "";
+  if (!listening.value) autoAnalyzeError.value = "";
   activeTab.value = "cockpit";
+}
+
+function backToSession() {
+  const cand = sessionCand.value;
+  const pos = cand && ownerPosition(cand.id);
+  if (cand && pos) selectCandidateNode(pos, cand);
 }
 
 async function togglePositionExpand(pos: Position) {
@@ -247,7 +296,11 @@ async function deletePositionNode(pos: Position) {
     showToast("至少需保留一个岗位节点");
     return;
   }
-  if (!window.confirm(`确定删除岗位「${pos.title}」及其下 ${pos.candidates.length} 份简历记录吗？`)) {
+  if (listening.value && pos.candidates.some((c) => c.id === sessionCandId.value)) {
+    showToast("该岗位下有候选人正在收听，请先停止收听再删除");
+    return;
+  }
+  if (!(await confirmDanger(`确定删除岗位「${pos.title}」及其下 ${pos.candidates.length} 份简历记录吗？`))) {
     return;
   }
   const idx = positions.value.findIndex((p) => p.id === pos.id);
@@ -283,7 +336,13 @@ async function saveEditCandidate() {
         dstPos.expanded = true;
         dstPos.candidates.unshift(cand);
         selectedPosId.value = dstPos.id;
-        rubricQuestionsText.value = dstPos.rubric.custom_questions.join("\n");
+        syncPosFormTexts(dstPos);
+        // 红线按新岗位重建；jj-core 结果是按旧岗位画像算的，不能带到新岗位
+        cand.veto_checks = vetoChecksFor(dstPos, cand);
+        cand.jj_assessment_json = null;
+        cand.jj_dim_scores = [];
+        cand.score_trail = null;
+        if (cand.score_source?.startsWith("jj-core")) cand.score_source = "转岗待重评";
       }
     }
   }
@@ -305,12 +364,14 @@ async function handleOpenOriginalPdf() {
 }
 
 async function handleReplacePdf() {
-  if (!currentPos.value || !currentCand.value) return;
+  const pos = currentPos.value;
+  const cand = currentCand.value;
+  if (!pos || !cand) return;
   try {
-    const updated = await pickAndReplaceCandidatePdf(currentPos.value.id, currentCand.value.id);
+    const updated = await pickAndReplaceCandidatePdf(pos.id, cand.id);
     if (updated) {
-      currentCand.value.resume_pdf = updated.resume_pdf;
-      currentCand.value.resume_text = updated.resume_text;
+      cand.resume_pdf = updated.resume_pdf;
+      cand.resume_text = updated.resume_text;
       await persistAllPositions();
       showToast("已替换简历 PDF 并重新提取文本");
     }
@@ -603,7 +664,7 @@ async function enrollVoiceprint() {
 }
 
 async function handleDeleteVoiceprint(vp: VoiceprintSummary) {
-  if (!window.confirm(`确定删除面试官「${vp.label}」的声纹记录吗？`)) return;
+  if (!(await confirmDanger(`确定删除面试官「${vp.label}」的声纹记录吗？`))) return;
   try {
     voiceprints.value = await vpDelete(vp.id);
     showToast(`已删除声纹：${vp.label}`);
@@ -698,14 +759,16 @@ async function startListeningFromTest() {
 }
 
 async function clearVoiceprints() {
-  if (!window.confirm("确定清空所有已录入的面试官声纹吗？")) return;
+  if (!(await confirmDanger("确定清空所有已录入的面试官声纹吗？"))) return;
   await vpClear();
   voiceprints.value = [];
   showToast("已清空已录入声纹（将使用在线盲聚类区分说话人）");
 }
 
 async function startListening() {
-  if (!config.value || !currentCand.value) return;
+  const cand = currentCand.value;
+  if (!config.value || !cand || startingListen) return;
+  startingListen = true;
   try {
     const micId = config.value.mic_device_id || undefined;
     const secId = config.value.secondary_device_id || "display";
@@ -739,12 +802,13 @@ async function startListening() {
         micId
       );
     }
-    await asrStart(config.value, currentCand.value.id, currentCand.value.name, audioMode.value);
+    sessionCandId.value = cand.id;
+    livePartialText.value = "";
+    await asrStart(config.value, cand.id, cand.name, audioMode.value);
     listening.value = true;
     asrError.value = "";
     elapsedSec.value = 0;
-    partialText.value = "";
-    lastAnalyzedUttCount = currentCand.value.utterances.length;
+    lastAnalyzedUttCount = cand.utterances.length;
     clockTimer = window.setInterval(() => {
       elapsedSec.value += 1;
     }, 1000);
@@ -755,10 +819,10 @@ async function startListening() {
       if (
         autoAnalyze.value &&
         !analyzing.value &&
-        currentCand.value &&
-        currentCand.value.utterances.length > lastAnalyzedUttCount
+        sessionCand.value &&
+        sessionCand.value.utterances.length > lastAnalyzedUttCount
       ) {
-        void runLiveAnalysis(true);
+        void runLiveAnalysis(true, sessionCand.value);
       }
     }, intervalMs);
     showToast(
@@ -774,6 +838,8 @@ async function startListening() {
     await asrStop().catch(() => {});
     listening.value = false;
     showToast(`启动收听失败：${String(e)}`);
+  } finally {
+    startingListen = false;
   }
 }
 
@@ -782,7 +848,8 @@ async function stopListening() {
   displayRecorder.stop();
   listening.value = false;
   audioLevel.value = 0;
-  partialText.value = "";
+  livePartialText.value = "";
+  const cand = sessionCand.value;
   if (clockTimer) {
     clearInterval(clockTimer);
     clockTimer = null;
@@ -793,8 +860,8 @@ async function stopListening() {
   }
   try {
     const savedAudio = await asrStop();
-    if (savedAudio && currentCand.value) {
-      currentCand.value.last_audio_path = savedAudio;
+    if (savedAudio && cand) {
+      cand.last_audio_path = savedAudio;
       await persistAllPositions();
       showToast("已停止收听，录音已自动归档");
     } else {
@@ -805,17 +872,20 @@ async function stopListening() {
   }
 }
 
-async function runLiveAnalysis(silent = false) {
-  if (!config.value || !currentCand.value || !rubric.value || analyzing.value) return;
+async function runLiveAnalysis(silent = false, target?: Candidate) {
+  // 先固定分析对象：等待期间用户可能切换到其他候选人
+  const c = target ?? currentCand.value;
+  const pos = c ? ownerPosition(c.id) : null;
+  if (!config.value || !c || !pos || analyzing.value) return;
+  const isSession = c.id === sessionCandId.value;
   analyzing.value = true;
   try {
     const res = await analyzeLive(
       config.value,
-      currentCand.value,
-      rubric.value,
-      elapsedSec.value
+      c,
+      pos.rubric,
+      isSession ? elapsedSec.value : 0
     );
-    const c = currentCand.value;
     // 若尚未记录简历初评基准分，且之前已有评分，先保留一份基准以便对照涨跌
     if (!c.initial_scores && avgFiveNum(c.scores) !== null) {
       c.initial_scores = JSON.parse(JSON.stringify(c.scores));
@@ -837,8 +907,10 @@ async function runLiveAnalysis(silent = false) {
     if (res.signals.length) {
       c.signals = [...res.signals, ...c.signals].slice(0, 16);
     }
-    lastAnalyzedUttCount = c.utterances.length;
-    lastAnalyzeAt.value = Date.now();
+    if (isSession) {
+      lastAnalyzedUttCount = c.utterances.length;
+      lastAnalyzeAt.value = Date.now();
+    }
     autoAnalyzeError.value = "";
     analysisMeta.value = `${res.engine} · ${res.latency_ms}ms`;
     await persistAllPositions();
@@ -1008,24 +1080,26 @@ async function runKbAsk() {
 }
 
 async function runJjLiveRecalc() {
-  if (!config.value || !currentPos.value || !currentCand.value || recalculatingJj.value) return;
+  const pos = currentPos.value;
+  const cand = currentCand.value;
+  if (!config.value || !pos || !cand || recalculatingJj.value) return;
   if (!jjReady.value) {
     showToast("请先在「全局设置 → 鉴见平台 jj-core」启用并填写 API Key");
     return;
   }
-  if (!currentPos.value.jj_profile_json) {
+  if (!pos.jj_profile_json) {
     showToast("当前岗位尚未生成 v2 岗位画像，请先到「岗位列表 / JD」点 AI 自动拆解");
     return;
   }
   recalculatingJj.value = true;
   try {
-    const res = await jjInterviewAssess(config.value, currentPos.value, currentCand.value);
-    currentCand.value.score_trail = res.trail;
+    const res = await jjInterviewAssess(config.value, pos, cand);
+    cand.score_trail = res.trail;
     if (res.dim_scores?.length) {
-      currentCand.value.jj_dim_scores = res.dim_scores;
+      cand.jj_dim_scores = res.dim_scores;
     }
-    currentCand.value.score_source = "jj-core 实时重算";
-    if (res.trail.decision) currentCand.value.verdict = res.trail.decision;
+    cand.score_source = "jj-core 实时重算";
+    if (res.trail.decision) cand.verdict = res.trail.decision;
     await persistAllPositions();
     showToast(
       `jj-core 已按当前对话重算（${res.trail.from_score.toFixed(1)} → ${res.trail.to_score.toFixed(1)}）`
@@ -1038,21 +1112,23 @@ async function runJjLiveRecalc() {
 }
 
 async function runGenerateReport() {
-  if (!config.value || !currentPos.value || !currentCand.value || !rubric.value || generatingReport.value) return;
+  const pos = currentPos.value;
+  const cand = currentCand.value;
+  if (!config.value || !pos || !cand || generatingReport.value) return;
   generatingReport.value = true;
   try {
-    if (config.value.jj_enabled && config.value.jj_api_key && currentPos.value.jj_profile_json) {
+    if (config.value.jj_enabled && config.value.jj_api_key && pos.jj_profile_json) {
       try {
-        const res = await jjInterviewAssess(config.value, currentPos.value, currentCand.value);
-        currentCand.value.score_trail = res.trail;
+        const res = await jjInterviewAssess(config.value, pos, cand);
+        cand.score_trail = res.trail;
         if (res.dim_scores?.length) {
-          currentCand.value.jj_dim_scores = res.dim_scores;
+          cand.jj_dim_scores = res.dim_scores;
         }
-        currentCand.value.score_source = "jj-core 引擎重算";
-        if (res.trail.decision) currentCand.value.verdict = res.trail.decision;
-        if (res.report_md) currentCand.value.final_report = res.report_md;
+        cand.score_source = "jj-core 引擎重算";
+        if (res.trail.decision) cand.verdict = res.trail.decision;
+        if (res.report_md) cand.final_report = res.report_md;
         await persistAllPositions();
-        reportModalOpen.value = true;
+        if (currentCand.value?.id === cand.id) reportModalOpen.value = true;
         showToast(
           `jj-core 引擎重算完成（${res.trail.from_score.toFixed(1)} → ${res.trail.to_score.toFixed(1)}）`
         );
@@ -1061,11 +1137,11 @@ async function runGenerateReport() {
         showToast(`jj-core 重算回退本地终评：${String(jjErr)}`);
       }
     }
-    const md = await generateFinalReport(config.value, currentCand.value, rubric.value);
-    currentCand.value.final_report = md;
+    const md = await generateFinalReport(config.value, cand, pos.rubric);
+    cand.final_report = md;
     await persistAllPositions();
-    reportModalOpen.value = true;
-    showToast("6 节结构化终评报告已生成");
+    if (currentCand.value?.id === cand.id) reportModalOpen.value = true;
+    showToast(`${cand.name} 的 6 节结构化终评报告已生成`);
   } catch (e) {
     showToast(`生成终评失败：${String(e)}`);
   } finally {
@@ -1083,8 +1159,9 @@ async function undoAudioReconstruct() {
 }
 
 async function runAudioCalibration() {
-  if (!config.value || !currentCand.value || analyzingAudio.value) return;
-  if (!currentCand.value.last_audio_path) {
+  const cand = currentCand.value;
+  if (!config.value || !cand || analyzingAudio.value) return;
+  if (!cand.last_audio_path) {
     showToast("当前候选人尚无归档录音，请先完成一次收听或上传录音");
     return;
   }
@@ -1092,29 +1169,29 @@ async function runAudioCalibration() {
   try {
     const res = await analyzeAudioFile(
       config.value,
-      currentCand.value.last_audio_path,
-      currentCand.value
+      cand.last_audio_path,
+      cand
     );
     const msgs: string[] = [];
     if (res.utterances?.length) {
       // 备份重构前记录（支持一键撤销），并用原声重听重构的清晰多面试官对话替换
       reconstructBackup.value = {
-        candId: currentCand.value.id,
-        utterances: JSON.parse(JSON.stringify(currentCand.value.utterances)),
+        candId: cand.id,
+        utterances: JSON.parse(JSON.stringify(cand.utterances)),
       };
-      currentCand.value.utterances = res.utterances;
+      cand.utterances = res.utterances;
       msgs.push(`已重听并重构 ${res.utterances.length} 轮清晰对话`);
     }
     if (res.signals?.length) {
-      currentCand.value.signals = [...res.signals, ...currentCand.value.signals].slice(0, 24);
+      cand.signals = [...res.signals, ...cand.signals].slice(0, 24);
       msgs.push(`新增 ${res.signals.length} 条校准信号`);
     }
     await persistAllPositions();
-    scrollTranscriptToBottom();
+    if (currentCand.value?.id === cand.id) scrollTranscriptToBottom();
     if (msgs.length) {
       showToast(`原声复核完成：${msgs.join(" · ")}`);
       if (!analyzing.value) {
-        void runLiveAnalysis(true);
+        void runLiveAnalysis(true, cand);
       }
     } else {
       showToast("原声复核完成，未发现明显异常");
@@ -1199,39 +1276,58 @@ async function handleSaveRubric() {
 }
 
 async function handleCreateCandidate() {
-  if (!currentPos.value) return;
+  const pos = currentPos.value;
+  if (!pos) return;
   try {
     const added = await createCandidateInPosition(
-      currentPos.value.id,
+      pos.id,
       newCandName.value,
       newCandAge.value,
       newCandSlot.value,
       newCandMode.value
     );
-    currentPos.value.expanded = true;
-    currentPos.value.candidates.unshift(added);
+    pos.expanded = true;
+    pos.candidates.unshift(added);
+    selectedPosId.value = pos.id;
     selectedId.value = added.id;
     activeTab.value = "cockpit";
     newCandModalOpen.value = false;
     newCandName.value = "";
     newCandAge.value = "";
     newCandSlot.value = "";
-    showToast(`已在「${currentPos.value.title}」新建候选人：${added.name}`);
+    showToast(`已在「${pos.title}」新建候选人：${added.name}`);
   } catch (e) {
     showToast(`新建失败：${String(e)}`);
   }
 }
 
+/** 校验导入的 Rubric JSON：缺少必要字段返回 null，其余缺失或类型不对的字段补空 */
+function normalizeRubric(raw: unknown): Rubric | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  if (!text(r.role_title) || !Array.isArray(r.custom_questions)) return null;
+  return {
+    role_title: text(r.role_title),
+    core_goal: text(r.core_goal),
+    key_traits: text(r.key_traits),
+    pragmatic_bar: text(r.pragmatic_bar),
+    custom_questions: r.custom_questions.map(text).filter(Boolean),
+    extra_notes: text(r.extra_notes),
+  };
+}
+
 async function handlePickJdFile() {
+  const pos = currentPos.value;
   try {
     const res = await pickJdFile();
     if (!res) return;
-    if (res.path.toLowerCase().endsWith(".json") && currentPos.value) {
-      const parsed = JSON.parse(res.text) as Rubric;
-      if (parsed.role_title && Array.isArray(parsed.custom_questions)) {
-        currentPos.value.rubric = parsed;
-        currentPos.value.title = parsed.role_title;
-        rubricQuestionsText.value = parsed.custom_questions.join("\n");
+    if (res.path.toLowerCase().endsWith(".json") && pos) {
+      const parsed = normalizeRubric(JSON.parse(res.text));
+      if (parsed) {
+        pos.rubric = parsed;
+        pos.title = parsed.role_title;
+        if (currentPos.value?.id === pos.id) syncPosFormTexts(pos);
         await persistAllPositions();
         showToast("已导入 Rubric JSON 配置并保存");
         return;
@@ -1250,17 +1346,18 @@ async function handlePickJdFile() {
 }
 
 async function handleParseJd() {
-  if (!config.value || !currentPos.value || parsingJd.value) return;
+  const pos = currentPos.value;
+  if (!config.value || !pos || parsingJd.value) return;
   parsingJd.value = true;
   try {
     if (config.value.jj_enabled && config.value.jj_api_key && jdPasteText.value.trim()) {
       try {
-        const res = await jjJdParse(config.value, currentPos.value.title, jdPasteText.value);
-        currentPos.value.rubric = res.rubric;
-        currentPos.value.title = res.rubric.role_title;
-        currentPos.value.veto_rules = res.veto_rules;
-        currentPos.value.jj_profile_json = res.jj_profile_json;
-        syncPosFormTexts(currentPos.value);
+        const res = await jjJdParse(config.value, pos.title, jdPasteText.value);
+        pos.rubric = res.rubric;
+        pos.title = res.rubric.role_title;
+        pos.veto_rules = res.veto_rules;
+        pos.jj_profile_json = res.jj_profile_json;
+        if (currentPos.value?.id === pos.id) syncPosFormTexts(pos);
         await persistAllPositions();
         showToast(`jj-core 已解析 v2 岗位画像（含 ${res.veto_rules.length} 条红线必核项）`);
         return;
@@ -1269,9 +1366,9 @@ async function handleParseJd() {
       }
     }
     const parsed = await parseJdToRubric(config.value, jdPasteText.value, jdPdfPath.value);
-    currentPos.value.rubric = parsed;
-    currentPos.value.title = parsed.role_title;
-    syncPosFormTexts(currentPos.value);
+    pos.rubric = parsed;
+    pos.title = parsed.role_title;
+    if (currentPos.value?.id === pos.id) syncPosFormTexts(pos);
     await persistAllPositions();
     showToast(`已自动拆解并更新岗位标准：${parsed.role_title}`);
   } catch (e) {
@@ -1359,12 +1456,14 @@ async function importPdfPathsIntoPosition(pos: Position, filePaths: string[]) {
 }
 
 async function handleUploadAudio() {
-  if (!currentPos.value || !currentCand.value || uploadingAudio.value) return;
+  const pos = currentPos.value;
+  const cand = currentCand.value;
+  if (!pos || !cand || uploadingAudio.value) return;
   uploadingAudio.value = true;
   try {
-    const saved = await pickAndImportAudioForCandidate(currentPos.value.id, currentCand.value.id);
+    const saved = await pickAndImportAudioForCandidate(pos.id, cand.id);
     if (saved) {
-      currentCand.value.last_audio_path = saved;
+      cand.last_audio_path = saved;
       await persistAllPositions();
       showToast(`录音已上传归档，可点击右侧「重听对照复核」进行原声精听`);
     }
@@ -1387,6 +1486,10 @@ async function handleNativeDrop(paths: string[], x: number, y: number) {
   dragHoverPosId.value = "";
   if (!paths.length) return;
 
+  // 导入 PDF 会切换选中项，先记住拖放时的录音归属
+  const audioPos = currentPos.value;
+  const audioCand = currentCand.value;
+
   const pdfs = paths.filter((p) => p.toLowerCase().endsWith(".pdf"));
   const audios = paths.filter((p) =>
     /\.(mp3|m4a|wav|aac|ogg|flac|mp4|webm)$/i.test(p)
@@ -1404,17 +1507,17 @@ async function handleNativeDrop(paths: string[], x: number, y: number) {
     }
   }
 
-  if (audios.length && currentPos.value && currentCand.value) {
+  if (audios.length && audioPos && audioCand) {
     uploadingAudio.value = true;
     try {
       const saved = await importAudioFromPath(
-        currentPos.value.id,
-        currentCand.value.id,
+        audioPos.id,
+        audioCand.id,
         audios[0]
       );
-      currentCand.value.last_audio_path = saved;
+      audioCand.last_audio_path = saved;
       await persistAllPositions();
-      showToast(`已拖入录音并关联至「${currentCand.value.name}」，可点击「重听对照复核」`);
+      showToast(`已拖入录音并关联至「${audioCand.name}」，可点击「重听对照复核」`);
     } catch (e) {
       showToast(`拖入录音失败：${String(e)}`);
     } finally {
@@ -1456,7 +1559,11 @@ async function handleImportPdf(targetPos?: Position) {
 }
 
 async function deleteCandidateNode(pos: Position, cand: Candidate) {
-  if (!window.confirm(`确定从「${pos.title}」中删除简历/候选人「${cand.name}」吗？`)) {
+  if (listening.value && cand.id === sessionCandId.value) {
+    showToast("正在为该候选人收听，请先停止收听再删除");
+    return;
+  }
+  if (!(await confirmDanger(`确定从「${pos.title}」中删除简历/候选人「${cand.name}」吗？`))) {
     return;
   }
   const idx = pos.candidates.findIndex((c) => c.id === cand.id);
@@ -1536,30 +1643,41 @@ async function copyReport() {
 onMounted(async () => {
   const [cfg, posList, clis, vps, devs] = await Promise.all([
     loadConfig(),
-    loadPositions(),
-    detectLocalClis(),
-    vpList(),
-    listAudioInputDevices(false),
+    loadPositions().catch((e) => {
+      storageError.value = String(e);
+      return null;
+    }),
+    detectLocalClis().catch(() => []),
+    vpList().catch((e) => {
+      storageNotice.value = String(e);
+      return [];
+    }),
+    listAudioInputDevices(false).catch(() => []),
   ]);
   config.value = cfg;
   applyTheme(cfg.theme);
-  positions.value = posList;
-  if (posList[0]) {
-    selectPosition(posList[0]);
+  if (posList) {
+    positions.value = posList;
+    positionsLoaded.value = true;
+    if (posList[0]) selectPosition(posList[0]);
   }
+  const notices = await takeStorageNotices().catch(() => []);
+  if (notices.length) storageNotice.value = [storageNotice.value, ...notices].filter(Boolean).join("；");
   cliTools.value = clis;
   voiceprints.value = vps;
   audioDevices.value = devs;
 
   unlisteners = await subscribeAsrEvents({
     onPartial: (p) => {
-      partialText.value = p.text;
+      livePartialText.value = p.text;
       asrError.value = "";
     },
     onFinal: async (p) => {
-      partialText.value = "";
+      livePartialText.value = "";
       asrError.value = "";
-      if (!currentCand.value || !p.text.trim()) return;
+      // 按事件自带的候选人归档，不能用当前选中项
+      const cand = findCandidate(p.candidate_id);
+      if (!cand || !p.text.trim()) return;
       let note: string | null = null;
       if (p.source === "dual_track") note = "双轨";
       else if (p.source === "voiceprint") {
@@ -1570,7 +1688,7 @@ onMounted(async () => {
       else if (p.source === "cluster") note = `聚类 ${p.similarity.toFixed(2)}`;
       const nextRole = p.role === "interviewer" ? "interviewer" : "candidate";
       const cleanText = p.text.trim();
-      const list = currentCand.value.utterances;
+      const list = cand.utterances;
       const prev = list[list.length - 1];
       // 自动合并同一说话人 8 秒内的连续碎句（总长 <= 180 字），避免实录碎成一屏
       let merged = false;
@@ -1597,13 +1715,14 @@ onMounted(async () => {
           audio_note: note,
         });
       }
-      await persistAllPositions();
-      scrollTranscriptToBottom();
+      // 保存失败会常驻提示，不能因此中断转写和分析
+      await persistAllPositions().catch(() => {});
+      if (cand.id === currentCand.value?.id) scrollTranscriptToBottom();
       // 收到新实录时，若开启自动分析且距上次分析已满间隔（或本场首次），立即触发实时分析
       if (listening.value && autoAnalyze.value && !analyzing.value && config.value) {
         const minGapMs = Math.max(8, config.value.auto_analyze_interval_sec) * 1000;
         if (lastAnalyzeAt.value === 0 || Date.now() - lastAnalyzeAt.value >= minGapMs) {
-          void runLiveAnalysis(true);
+          void runLiveAnalysis(true, cand);
         }
       }
     },
@@ -1671,11 +1790,10 @@ onMounted(async () => {
         // 3. 若有纠错或补录落地，立即回灌触发一次实时分析（更新追问与五维分）
         if (
           (patchedCount > 0 || backfilledCount > 0) &&
-          target.id === currentCand.value?.id &&
           autoAnalyze.value &&
           !analyzing.value
         ) {
-          void runLiveAnalysis(true);
+          void runLiveAnalysis(true, target);
         }
         break;
       }
@@ -1717,7 +1835,7 @@ onBeforeUnmount(() => {
       <span class="hud-name">{{ currentCand?.name ?? "未选择" }} · {{ currentCand?.tier }}</span>
       <div class="hud-top-right">
         <span class="live-pill" :class="{ active: listening }" @click="toggleListening">
-          <span class="live-dot"></span><span class="num">{{ listening ? elapsedLabel : "收听" }}</span>
+          <span class="live-dot"></span><span class="num">{{ !listening ? "收听" : listeningHere ? elapsedLabel : `${sessionCand?.name ?? "其他人"} ${elapsedLabel}` }}</span>
         </span>
         <button class="btn-mini" @click="toggleHud">展开</button>
       </div>
@@ -1919,7 +2037,7 @@ onBeforeUnmount(() => {
             </div>
             <span class="live-pill" :class="{ active: listening }" @click="toggleListening">
               <span class="live-dot"></span>
-              <span class="num">{{ listening ? `停止 ${elapsedLabel}` : "开始收听" }}</span>
+              <span class="num">{{ !listening ? "开始收听" : listeningHere ? `停止 ${elapsedLabel}` : `停止「${sessionCand?.name ?? "其他人"}」${elapsedLabel}` }}</span>
             </span>
             <button class="btn-primary-sm" :disabled="analyzing" @click="runLiveAnalysis()">
               {{ analyzing ? "分析中…" : "立即追问" }}
@@ -2058,13 +2176,13 @@ onBeforeUnmount(() => {
                 <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
                   <span
                     class="auto-state-pill"
-                    :class="{ running: analyzing, err: !!autoAnalyzeError, ok: listening && autoAnalyze && !autoAnalyzeError && !analyzing }"
+                    :class="{ running: analyzing, err: !!autoAnalyzeError, ok: listeningHere && autoAnalyze && !autoAnalyzeError && !analyzing }"
                     :title="autoAnalyzeError || (analyzing ? '正在调用 AI 刷新追问与评分' : '实时自动分析状态')"
                     @click="runLiveAnalysis(false)"
                   >
-                    <i class="status-dot" :class="{ on: analyzing || (listening && autoAnalyze && !autoAnalyzeError) }"></i>
+                    <i class="status-dot" :class="{ on: analyzing || (listeningHere && autoAnalyze && !autoAnalyzeError) }"></i>
                     <span>
-                      {{ analyzing ? "实时分析中…" : autoAnalyzeError ? "分析异常 · 点此重试" : (listening && autoAnalyze ? "自动分析运行中" : "自动分析待机") }}
+                      {{ analyzing ? "实时分析中…" : autoAnalyzeError ? "分析异常 · 点此重试" : (listeningHere && autoAnalyze ? "自动分析运行中" : "自动分析待机") }}
                     </span>
                   </span>
                   <button
@@ -2082,7 +2200,7 @@ onBeforeUnmount(() => {
 
               <div ref="docPaneRef" class="transcript-scroll">
                 <div v-if="!currentCand.utterances.length && !partialText" class="transcript-empty">
-                  <template v-if="listening">
+                  <template v-if="listeningHere">
                     已开启收听，正在等待人声说话…（识别到的每句话会实时显示在这里，并自动触发 AI 追问与评分）
                   </template>
                   <template v-else>
@@ -2103,25 +2221,30 @@ onBeforeUnmount(() => {
               </div>
 
               <!-- 底部常驻实时语音字幕与电平条（永不滚出视野） -->
-              <div class="live-caption-dock" :class="{ active: listening, hasText: !!partialText }">
+              <div class="live-caption-dock" :class="{ active: listeningHere, hasText: !!partialText }">
                 <div class="caption-left">
-                  <span class="live-dot" :class="{ pulse: listening }"></span>
-                  <span class="caption-tag">{{ listening ? (audioMode === "dual" ? "双轨收听中" : "单麦收听中") : "未收听" }}</span>
+                  <span class="live-dot" :class="{ pulse: listeningHere }"></span>
+                  <span class="caption-tag">{{ listeningHere ? (audioMode === "dual" ? "双轨收听中" : "单麦收听中") : "未收听" }}</span>
                   <div class="meter" title="实时麦克风拾音电平">
-                    <i :style="{ width: `${listening ? Math.max(4, audioLevel) : 0}%` }"></i>
+                    <i :style="{ width: `${listeningHere ? Math.max(4, audioLevel) : 0}%` }"></i>
                   </div>
                 </div>
                 <div class="caption-text">
                   <template v-if="partialText">
                     <b>正在识别：</b>{{ partialText }}
                   </template>
-                  <template v-else-if="listening">
+                  <template v-else-if="listeningHere">
                     <span class="muted-xs">正在实时收音，等待说话…（若电平条不动请点顶部「设备」切换麦克风）</span>
                   </template>
                   <template v-else>
                     <span class="muted-xs">点击顶部「开始收听」后，这里将实时滚动显示当前语音识别内容</span>
                   </template>
                 </div>
+              </div>
+
+              <div v-if="listening && sessionCand && !listeningHere" class="session-bar">
+                <span class="truncate">正在为「{{ sessionCand.name }}」收听，对话和录音会记到对方名下</span>
+                <button class="btn-tiny" @click="backToSession">回到本场</button>
               </div>
 
               <div v-if="asrError" class="auto-err-bar">
@@ -3085,6 +3208,12 @@ onBeforeUnmount(() => {
     </template>
   </div>
 
+  <!-- 数据读写异常与恢复提示（常驻，避免一闪而过） -->
+  <div v-if="storageError || storageNotice" class="storage-bar" :class="{ err: !!storageError }">
+    <span>{{ storageError || storageNotice }}</span>
+    <button v-if="!storageError" class="btn-tiny" @click="storageNotice = ''">知道了</button>
+  </div>
+
   <div v-if="toast" class="toast">{{ toast }}</div>
 </template>
 
@@ -3208,6 +3337,11 @@ onBeforeUnmount(() => {
 .auto-state-pill.ok { border-color: color-mix(in srgb, var(--live) 45%, var(--border)); color: var(--live); }
 .auto-state-pill.running { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); }
 .auto-state-pill.err { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+.session-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 6px 12px; font-size: 12px; border-top: 1px solid var(--border);
+  background: var(--brand-soft); color: var(--text-1);
+}
 .auto-err-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 6px 14px; background: var(--danger-soft); color: var(--danger); font-size: 12px;
@@ -3369,6 +3503,13 @@ th { color: var(--text-3); font-size: 12px; }
   flex: 1; overflow-y: auto; padding: 18px 22px; margin: 0; white-space: pre-wrap;
   font-family: var(--font); font-size: 13.5px; line-height: 1.7; color: var(--text-1);
 }
+.storage-bar {
+  position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 120;
+  max-width: min(860px, calc(100vw - 32px)); display: flex; align-items: center; gap: 10px;
+  padding: 8px 14px; border-radius: 8px; font-size: 12.5px; word-break: break-all;
+  background: var(--surface); color: var(--text-1); border: 1px solid var(--border-strong);
+}
+.storage-bar.err { border-color: var(--danger); color: var(--danger); }
 .toast {
   position: fixed; bottom: 20px; right: 24px; background: var(--text-1); color: var(--surface);
   padding: 9px 16px; border-radius: 10px; font-size: 12.5px; font-weight: 500; box-shadow: var(--shadow-card); z-index: 70;

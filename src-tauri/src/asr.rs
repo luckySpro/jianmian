@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 #[derive(Clone, Serialize)]
 pub struct AsrEventPayload {
+    pub candidate_id: String,
     pub channel: String,
     pub role: String,       // "interviewer" | "candidate"
     pub similarity: f32,    // 0.0 ~ 1.0
@@ -273,6 +274,7 @@ impl AsrManager {
         let threshold = cfg.vp_threshold;
         let ch_name = channel.to_string();
         let app_clone = app.clone();
+        let cand_id = candidate_id.to_string();
 
         // 后台连接循环：支持握手缓冲 + 断线自动重连（最多 10 次）+ 时间偏移对齐
         let task_handle = tokio::spawn(async move {
@@ -461,6 +463,7 @@ impl AsrManager {
                                                     }
                                                 }
                                                 let _ = app_clone.emit("asr-final", AsrEventPayload {
+                                                    candidate_id: cand_id.clone(),
                                                     channel: ch_name.clone(),
                                                     role,
                                                     similarity,
@@ -472,6 +475,7 @@ impl AsrManager {
                                             } else {
                                                 let preview_role = if ch_name == "interviewer" { "interviewer" } else { "candidate" };
                                                 let _ = app_clone.emit("asr-partial", AsrEventPayload {
+                                                    candidate_id: cand_id.clone(),
                                                     channel: ch_name.clone(),
                                                     role: preview_role.to_string(),
                                                     similarity: 0.0,
