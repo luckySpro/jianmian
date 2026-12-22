@@ -122,9 +122,9 @@ const asrTestResult = ref("");
 const asrTestOk = ref<boolean | null>(null);
 
 const VOICE_SCRIPTS = [
-  "你好，欢迎参加今天的面试。方便先用两分钟介绍一下你最近主导的核心项目，以及你在里面亲手解决的最难的问题吗？",
-  "平时你在开发里主要用哪些 AI 编程工具？你觉得它给你带来了多大提效，最近有没有抓出过 AI 生成代码的隐蔽坑？",
-  "如果项目交付期需要去客户现场驻场一到两个月，配合团队一起救火推进上线，你这边整体怎么看？",
+  "你好，欢迎参加今天的面试，方便先简单介绍一下自己吗？",
+  "平时你在开发里主要用哪些 AI 工具，最顺手的是哪一个？",
+  "如果项目需要短期去客户现场驻场支持，你这边怎么看？",
 ];
 const testResult = ref("");
 const reportModalOpen = ref(false);
@@ -578,9 +578,9 @@ async function enrollVoiceprint() {
   const label = vpNewName.value.trim() || `面试官 ${voiceprints.value.length + 1}`;
   vpLiveLevel.value = 0;
   try {
-    showToast(`请照着试音词自然朗读（共 5 秒）…`);
+    showToast(`请照着试音词用自然语速朗读（共 8 秒）…`);
     const b64 = await recordVoiceprintSample(
-      5,
+      8,
       (rem) => {
         enrollingRemain.value = rem;
       },
@@ -1766,7 +1766,7 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.8.6</span>
+        <span class="brand-ver">v0.8.7</span>
       </div>
 
       <div class="tree-head">
@@ -2734,7 +2734,7 @@ onBeforeUnmount(() => {
               <span><kbd>⌘ / Ctrl + Shift + H</kbd> 切换伴随浮窗</span>
               <span><kbd>⌘ / Ctrl + K</kbd> 搜索候选人</span>
             </div>
-            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.6</div>
+            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.7</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
@@ -2884,7 +2884,7 @@ onBeforeUnmount(() => {
             <input v-model="vpNewName" placeholder="例如：王总 / 张经理 / 技术面试官" />
           </label>
           <div class="script-card">
-            <div class="eyebrow" style="margin-bottom:4px;">标准试音词（点击下方按钮后用自然面试语速朗读 5 秒）</div>
+            <div class="eyebrow" style="margin-bottom:4px;">标准试音词（点击下方按钮后用自然面试语速朗读，共 8 秒）</div>
             <div style="font-size:13.5px;line-height:1.65;color:var(--text-1);">「{{ VOICE_SCRIPTS[vpScriptIdx] }}」</div>
           </div>
           <div style="display:flex;align-items:center;gap:12px;">
@@ -2894,7 +2894,7 @@ onBeforeUnmount(() => {
               :disabled="enrollingRemain > 0 || listening"
               @click="enrollVoiceprint"
             >
-              {{ enrollingRemain > 0 ? `正在录制声纹… 剩余 ${enrollingRemain}s` : listening ? "请先停止当前收听再录声纹" : "开始 5 秒试音录入" }}
+              {{ enrollingRemain > 0 ? `正在录制声纹… 剩余 ${enrollingRemain}s` : listening ? "请先停止当前收听再录声纹" : "开始 8 秒试音录入" }}
             </button>
             <div class="meter" style="flex:1;height:8px;" title="实时录音声压">
               <i :style="{ width: `${vpLiveLevel}%` }"></i>
