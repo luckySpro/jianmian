@@ -11,6 +11,7 @@ import type {
   Candidate,
   CliToolStatus,
   ExportFormat,
+  JjDimScore,
   JjLibraryAskResult,
   JjLibrarySummary,
   JjMeInfo,
@@ -446,6 +447,7 @@ export async function jjResumeMatch(
   verdict: string;
   summary: string;
   signals: RadarSignal[];
+  dim_scores: JjDimScore[];
   jj_assessment_json: unknown;
 }> {
   if (!isTauri()) throw new Error("请在桌面端调用 jj-core");
@@ -456,7 +458,7 @@ export async function jjInterviewAssess(
   cfg: AppConfig,
   position: Position,
   candidate: Candidate
-): Promise<{ trail: ScoreTrail; report_md: string }> {
+): Promise<{ trail: ScoreTrail; dim_scores: JjDimScore[]; report_md: string }> {
   if (!isTauri()) throw new Error("请在桌面端调用 jj-core");
   return invoke("cmd_jj_interview_assess", { cfg, position, candidate });
 }

@@ -426,17 +426,52 @@ function showToast(msg: string) {
   }, 3400);
 }
 
+function formatDimScore(score: number): string {
+  return score > 0.05 ? score.toFixed(1) : "待评";
+}
+
 function avgScore(c: Candidate): string {
   const s = c.scores;
-  return (
-    (s.tech_base.score +
-      s.ai_leverage.score +
-      s.coachable.score +
-      s.grit.score +
-      s.fde_pm.score) /
-    5
-  ).toFixed(1);
+  const vals = [
+    s.tech_base.score,
+    s.ai_leverage.score,
+    s.coachable.score,
+    s.grit.score,
+    s.fde_pm.score,
+  ].filter((v) => v > 0.05);
+  if (!vals.length) return "待评";
+  return (vals.reduce((acc, v) => acc + v, 0) / vals.length).toFixed(1);
 }
+
+function openJjSettings() {
+  activeTab.value = "settings";
+  settingsSubTab.value = "jjcore";
+}
+
+const jjReady = computed(() => Boolean(config.value?.jj_enabled && config.value?.jj_api_key?.trim()));
+
+const jjCapabilities = computed(() => {
+  const enabled = Boolean(config.value?.jj_enabled);
+  const hasKey = Boolean(config.value?.jj_api_key?.trim());
+  const baseReason = !enabled
+    ? "未开启 jj-core 开关"
+    : !hasKey
+    ? "未填写 API Key"
+    : "";
+  const engOk = !baseReason && (!jjMe.value || jjMe.value.has_engine);
+  const engReason = baseReason || (jjMe.value && !jjMe.value.has_engine ? "Key 缺少 engine 权限" : "已就绪");
+  const libOk = !baseReason && (!jjMe.value || jjMe.value.has_library);
+  const libReason = baseReason || (jjMe.value && !jjMe.value.has_library ? "Key 缺少 library 权限" : "已就绪");
+  const hasV2 = Boolean(currentPos.value?.jj_profile_json);
+  return [
+    { name: "JD 智能优化 (B-07)", active: engOk, detail: engOk ? "已激活 · 岗位页可一键优化 JD" : engReason },
+    { name: "v2 岗位画像与红线", active: engOk, detail: engOk ? (hasV2 ? "已激活 · 当前岗位已绑定 v2 画像" : "已激活 · 岗位页点「AI 自动拆解」生成") : engReason },
+    { name: "简历初筛匹配", active: engOk, detail: engOk ? "已激活 · 上传/解析简历自动输出维度与信号" : engReason },
+    { name: "面后引擎重算 (From→To)", active: engOk, detail: engOk ? "已激活 · 点「终评」自动重算并消疑" : engReason },
+    { name: "红线一票否决 & 防雷栏", active: true, detail: "已激活 · 本地 + jj-core 双模式均可用" },
+    { name: "V3 知识库实时查证", active: libOk, detail: libOk ? "已激活 · 驾驶舱顶栏可打开「知识库」" : libReason },
+  ];
+});
 
 function applyTheme(theme: "dark" | "light") {
   document.documentElement.dataset.theme = theme;
@@ -617,6 +652,7 @@ async function runLiveAnalysis(silent = false) {
     c.progress_summary = res.progress_summary || c.progress_summary;
     c.verdict = res.verdict || c.verdict;
     c.scores = res.scores;
+    c.score_source = `实时分析 · ${res.engine}`;
     if (res.next_questions.length) {
       // 防跳题：自动刷新且开启锁定时，保留当前未问完的主问题，新题进入备选队列
       const curActive = c.next_questions.find((q) => !q.asked);
@@ -663,11 +699,28 @@ async function parseCandidateInPosition(pos: Position, cand: Candidate, silent =
         asked: false,
       }));
     }
+    if (meta.scores) {
+      const s = meta.scores;
+      const hasAny =
+        s.tech_base.score > 0.05 ||
+        s.ai_leverage.score > 0.05 ||
+        s.coachable.score > 0.05 ||
+        s.grit.score > 0.05 ||
+        s.fde_pm.score > 0.05;
+      if (hasAny) {
+        cand.scores = s;
+        cand.score_source = "简历初评";
+      }
+    }
     // 若已启用 jj-core 且岗位已生成画像，追加面前初筛匹配
     if (config.value.jj_enabled && config.value.jj_api_key && pos.jj_profile_json && cand.resume_text) {
       try {
         const m = await jjResumeMatch(config.value, pos, cand);
         cand.jj_assessment_json = m.jj_assessment_json;
+        if (m.dim_scores?.length) {
+          cand.jj_dim_scores = m.dim_scores;
+        }
+        cand.score_source = "jj-core 初筛";
         if (m.signals.length) {
           cand.signals = [...m.signals, ...cand.signals].slice(0, 16);
         }
@@ -786,6 +839,10 @@ async function runGenerateReport() {
       try {
         const res = await jjInterviewAssess(config.value, currentPos.value, currentCand.value);
         currentCand.value.score_trail = res.trail;
+        if (res.dim_scores?.length) {
+          currentCand.value.jj_dim_scores = res.dim_scores;
+        }
+        currentCand.value.score_source = "jj-core 引擎重算";
         if (res.trail.decision) currentCand.value.verdict = res.trail.decision;
         if (res.report_md) currentCand.value.final_report = res.report_md;
         await persistAllPositions();
@@ -1041,6 +1098,9 @@ async function clearCurrentUtterances() {
 }
 
 async function persistScoreEdit() {
+  if (currentCand.value) {
+    currentCand.value.score_source = "手动微调";
+  }
   await persistAllPositions();
 }
 
@@ -1379,7 +1439,7 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.8.0</span>
+        <span class="brand-ver">v0.8.1</span>
       </div>
 
       <div class="tree-head">
@@ -1409,6 +1469,7 @@ onBeforeUnmount(() => {
             </button>
             <svg class="ic-tree" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="7" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/></svg>
             <span class="truncate tree-pos-title" :title="pos.title">{{ pos.title }}</span>
+            <span v-if="pos.jj_profile_json" class="v2-badge" title="已绑定 jj-core v2 岗位画像">v2</span>
             <span class="tree-pos-actions">
               <button class="tree-icon" title="批量上传 PDF 简历到此岗位" @click.stop="handleImportPdf(pos)">+</button>
               <button class="tree-icon" title="编辑此岗位标准 Rubric / JD" @click.stop="selectPosition(pos, true)">标准</button>
@@ -1502,9 +1563,18 @@ onBeforeUnmount(() => {
       <!-- 视图 1：面试驾驶舱 -->
       <template v-if="activeTab === 'cockpit' && currentCand">
         <header class="topbar">
-          <div style="min-width:0;">
+          <div style="min-width:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span class="top-name">{{ currentCand.name }}</span>
             <span class="top-meta">{{ currentCand.role_tag }} · {{ currentCand.slot }}</span>
+            <button
+              class="jj-status-pill"
+              :class="{ on: jjReady }"
+              :title="jjReady ? 'jj-core 增强引擎已启用，点击查看配置与 6 项能力状态' : '当前使用本地离线引擎，点击前往配置 jj-core'"
+              @click="openJjSettings"
+            >
+              <i class="status-dot" :class="{ on: jjReady }"></i>
+              <span>{{ jjReady ? "jj-core 已启用" : "本地引擎" }}</span>
+            </button>
           </div>
           <div class="top-right">
             <div class="mode-seg" title="选择谈话人识别模式">
@@ -1675,7 +1745,10 @@ onBeforeUnmount(() => {
           <!-- 右侧评分与雷达 -->
           <aside class="inspector">
             <div class="score-head">
-              <span class="score-big num">{{ avgScore(currentCand) }}</span>
+              <div style="display:flex;flex-direction:column;gap:2px;">
+                <span class="score-big num" :class="{ unrated: avgScore(currentCand) === '待评' }">{{ avgScore(currentCand) }}</span>
+                <span class="score-source-pill">{{ currentCand.score_source || "待评估" }}</span>
+              </div>
               <span class="verdict-pill">{{ currentCand.verdict }}</span>
             </div>
             <div v-if="currentCand.score_trail" class="trail-box num">
@@ -1685,6 +1758,24 @@ onBeforeUnmount(() => {
             <p v-if="currentCand.progress_summary" class="muted-sm" style="margin-top:-10px;">
               {{ currentCand.progress_summary }}
             </p>
+
+            <!-- jj-core 动态岗位维度评分（开启 jj-core 后按岗位画像自动生成） -->
+            <div v-if="currentCand.jj_dim_scores?.length" class="jj-dims-box num">
+              <div class="section-cap" style="margin-bottom:6px;display:flex;justify-content:space-between;">
+                <span>jj-core 岗位维度评分</span>
+                <span class="v2-badge">v2</span>
+              </div>
+              <div v-for="(d, di) in currentCand.jj_dim_scores" :key="di" class="jj-dim-row">
+                <div class="metric-top">
+                  <span class="truncate" :title="d.name">{{ d.name }}</span>
+                  <b>{{ d.score.toFixed(1) }}</b>
+                </div>
+                <div class="jj-dim-bar">
+                  <i :style="{ width: `${Math.min(100, d.score > 10 ? d.score : d.score * 10)}%` }"></i>
+                </div>
+                <div v-if="d.note" class="dim-note">{{ d.note }}</div>
+              </div>
+            </div>
 
             <!-- v2 红线必核项（不计分，一票否决） -->
             <div v-if="currentCand.veto_checks?.length" class="veto-box">
@@ -1704,24 +1795,29 @@ onBeforeUnmount(() => {
 
             <div class="metric-list num">
               <div class="metric-row">
-                <div class="metric-top"><span>专业底子</span><b>{{ currentCand.scores.tech_base.score.toFixed(1) }}</b></div>
-                <input v-model.number="currentCand.scores.tech_base.score" class="score-slider" type="range" min="1" max="10" step="0.5" @change="persistScoreEdit" />
+                <div class="metric-top"><span>专业底子</span><b :class="{ unrated: currentCand.scores.tech_base.score <= 0.05 }">{{ formatDimScore(currentCand.scores.tech_base.score) }}</b></div>
+                <input v-model.number="currentCand.scores.tech_base.score" class="score-slider" type="range" min="0" max="10" step="0.5" @change="persistScoreEdit" />
+                <div v-if="currentCand.scores.tech_base.note && currentCand.scores.tech_base.note !== '待考察'" class="dim-note">{{ currentCand.scores.tech_base.note }}</div>
               </div>
               <div class="metric-row">
-                <div class="metric-top"><span>AI 提效</span><b>{{ currentCand.scores.ai_leverage.score.toFixed(1) }}</b></div>
-                <input v-model.number="currentCand.scores.ai_leverage.score" class="score-slider" type="range" min="1" max="10" step="0.5" @change="persistScoreEdit" />
+                <div class="metric-top"><span>AI 提效</span><b :class="{ unrated: currentCand.scores.ai_leverage.score <= 0.05 }">{{ formatDimScore(currentCand.scores.ai_leverage.score) }}</b></div>
+                <input v-model.number="currentCand.scores.ai_leverage.score" class="score-slider" type="range" min="0" max="10" step="0.5" @change="persistScoreEdit" />
+                <div v-if="currentCand.scores.ai_leverage.note && currentCand.scores.ai_leverage.note !== '待考察'" class="dim-note">{{ currentCand.scores.ai_leverage.note }}</div>
               </div>
               <div class="metric-row">
-                <div class="metric-top"><span>可塑性</span><b>{{ currentCand.scores.coachable.score.toFixed(1) }}</b></div>
-                <input v-model.number="currentCand.scores.coachable.score" class="score-slider" type="range" min="1" max="10" step="0.5" @change="persistScoreEdit" />
+                <div class="metric-top"><span>可塑性</span><b :class="{ unrated: currentCand.scores.coachable.score <= 0.05 }">{{ formatDimScore(currentCand.scores.coachable.score) }}</b></div>
+                <input v-model.number="currentCand.scores.coachable.score" class="score-slider" type="range" min="0" max="10" step="0.5" @change="persistScoreEdit" />
+                <div v-if="currentCand.scores.coachable.note && currentCand.scores.coachable.note !== '待考察'" class="dim-note">{{ currentCand.scores.coachable.note }}</div>
               </div>
               <div class="metric-row">
-                <div class="metric-top"><span>抗压吃苦</span><b>{{ currentCand.scores.grit.score.toFixed(1) }}</b></div>
-                <input v-model.number="currentCand.scores.grit.score" class="score-slider" type="range" min="1" max="10" step="0.5" @change="persistScoreEdit" />
+                <div class="metric-top"><span>抗压吃苦</span><b :class="{ unrated: currentCand.scores.grit.score <= 0.05 }">{{ formatDimScore(currentCand.scores.grit.score) }}</b></div>
+                <input v-model.number="currentCand.scores.grit.score" class="score-slider" type="range" min="0" max="10" step="0.5" @change="persistScoreEdit" />
+                <div v-if="currentCand.scores.grit.note && currentCand.scores.grit.note !== '待考察'" class="dim-note">{{ currentCand.scores.grit.note }}</div>
               </div>
               <div class="metric-row">
-                <div class="metric-top"><span>FDE 潜质</span><b>{{ currentCand.scores.fde_pm.score.toFixed(1) }}</b></div>
-                <input v-model.number="currentCand.scores.fde_pm.score" class="score-slider" type="range" min="1" max="10" step="0.5" @change="persistScoreEdit" />
+                <div class="metric-top"><span>FDE 潜质</span><b :class="{ unrated: currentCand.scores.fde_pm.score <= 0.05 }">{{ formatDimScore(currentCand.scores.fde_pm.score) }}</b></div>
+                <input v-model.number="currentCand.scores.fde_pm.score" class="score-slider" type="range" min="0" max="10" step="0.5" @change="persistScoreEdit" />
+                <div v-if="currentCand.scores.fde_pm.note && currentCand.scores.fde_pm.note !== '待考察'" class="dim-note">{{ currentCand.scores.fde_pm.note }}</div>
               </div>
             </div>
 
@@ -1798,11 +1894,11 @@ onBeforeUnmount(() => {
               <tr v-for="c in candidates" :key="c.id" @click="selectedId = c.id; activeTab = 'cockpit'" style="cursor:pointer;">
                 <td><b>{{ c.name }}</b></td>
                 <td>{{ c.tier }}</td>
-                <td>{{ c.scores.tech_base.score.toFixed(1) }}</td>
-                <td>{{ c.scores.ai_leverage.score.toFixed(1) }}</td>
-                <td>{{ c.scores.coachable.score.toFixed(1) }}</td>
-                <td>{{ c.scores.grit.score.toFixed(1) }}</td>
-                <td>{{ c.scores.fde_pm.score.toFixed(1) }}</td>
+                <td>{{ formatDimScore(c.scores.tech_base.score) }}</td>
+                <td>{{ formatDimScore(c.scores.ai_leverage.score) }}</td>
+                <td>{{ formatDimScore(c.scores.coachable.score) }}</td>
+                <td>{{ formatDimScore(c.scores.grit.score) }}</td>
+                <td>{{ formatDimScore(c.scores.fde_pm.score) }}</td>
                 <td><b>{{ avgScore(c) }}</b></td>
                 <td><span class="verdict-pill">{{ c.verdict }}</span></td>
               </tr>
@@ -1829,7 +1925,10 @@ onBeforeUnmount(() => {
               @click="selectPosition(p, true)"
             >
               <div class="pos-mgr-top">
-                <b class="truncate">{{ p.title }}</b>
+                <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
+                  <b class="truncate">{{ p.title }}</b>
+                  <span v-if="p.jj_profile_json" class="v2-badge" title="已绑定 jj-core v2 岗位画像">v2</span>
+                </span>
                 <button
                   v-if="positions.length > 1"
                   class="tree-icon danger"
@@ -2044,6 +2143,19 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
+
+          <div class="jj-cap-section">
+            <div class="section-cap" style="margin-bottom:8px;">已集成的 6 项鉴见核心能力与当前激活状态</div>
+            <div class="jj-cap-grid">
+              <div v-for="(cap, ci) in jjCapabilities" :key="ci" class="jj-cap-card" :class="{ ok: cap.active }">
+                <div class="jj-cap-head">
+                  <i class="status-dot" :class="{ on: cap.active }"></i>
+                  <b>{{ cap.name }}</b>
+                </div>
+                <div class="muted-xs">{{ cap.detail }}</div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- 子页 2：出题策略与提示词（可视化管理 5 大智能出题能力） -->
@@ -2063,7 +2175,7 @@ onBeforeUnmount(() => {
               <input v-model="config.q_auto_fill_blindspots" type="checkbox" />
               <div>
                 <b>2. 母题覆盖追踪 + 五维盲区自动补盲</b>
-                <p class="muted-xs">自动识别岗位 Rubric 尚未覆盖的必问母题，以及五维中仍处于「待考察/6分」的空白维度，优先补齐区分度。</p>
+                <p class="muted-xs">自动识别岗位 Rubric 尚未覆盖的必问母题，以及五维中仍处于「待评」的空白维度，优先补齐区分度。</p>
               </div>
             </label>
             <label class="strategy-item">
@@ -2196,7 +2308,7 @@ onBeforeUnmount(() => {
               <span><kbd>⌘ / Ctrl + Shift + H</kbd> 切换伴随浮窗</span>
               <span><kbd>⌘ / Ctrl + K</kbd> 搜索候选人</span>
             </div>
-            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.0</div>
+            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.1</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
@@ -2843,4 +2955,43 @@ kbd {
   padding: 10px 12px; color: var(--text-1); font-family: inherit; font-size: 13px; outline: none; resize: vertical;
 }
 .truncate { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jj-status-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--text-3); font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.jj-status-pill:hover { border-color: var(--border-strong); color: var(--text-1); }
+.jj-status-pill.on { border-color: var(--live); background: var(--live-soft); color: var(--live); }
+.v2-badge {
+  font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: 4px;
+  background: var(--brand-soft); color: var(--brand); flex-shrink: 0; line-height: 1.5;
+}
+.score-big.unrated { font-size: 24px; color: var(--text-3); }
+.metric-top b.unrated { color: var(--text-3); font-weight: 500; }
+.score-source-pill {
+  font-size: 10.5px; color: var(--text-3); background: var(--surface);
+  border: 1px solid var(--border); padding: 1px 7px; border-radius: 99px; width: fit-content;
+}
+.dim-note {
+  font-size: 11px; color: var(--text-3); line-height: 1.4; margin-top: 2px;
+}
+.jj-dims-box {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+}
+.jj-dim-row { display: flex; flex-direction: column; gap: 3px; }
+.jj-dim-bar {
+  height: 5px; background: var(--surface-2); border-radius: 99px; overflow: hidden;
+}
+.jj-dim-bar i {
+  display: block; height: 100%; background: var(--brand); border-radius: 99px;
+}
+.jj-cap-section { padding-top: 12px; border-top: 1px solid var(--border); }
+.jj-cap-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.jj-cap-card {
+  padding: 9px 11px; border-radius: 9px; border: 1px solid var(--border);
+  background: var(--surface); display: flex; flex-direction: column; gap: 4px;
+}
+.jj-cap-card.ok { border-color: color-mix(in srgb, var(--live) 35%, var(--border)); }
+.jj-cap-head { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-1); }
 </style>

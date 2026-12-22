@@ -31,6 +31,7 @@ pub struct ParsedResumeMeta {
     pub focus_points: Vec<String>,
     pub starter_questions: Vec<String>,
     pub resume_text: Option<String>,
+    pub scores: FiveScores,
 }
 
 fn has_effort_suffix(model: &str) -> bool {
@@ -321,7 +322,13 @@ fn read_dim(v: &Value, key: &str, fallback: &DimensionScore) -> DimensionScore {
     let obj = &v[key];
     let score = obj["score"]
         .as_f64()
-        .map(|x| (x as f32).clamp(1.0, 10.0))
+        .map(|x| {
+            if x <= 0.05 {
+                0.0
+            } else {
+                (x as f32).clamp(1.0, 10.0)
+            }
+        })
         .unwrap_or(fallback.score);
     let note = obj["note"]
         .as_str()
@@ -428,7 +435,7 @@ pub async fn analyze_live(
             ("抗压吃苦", &cand.scores.grit),
             ("FDE 潜质", &cand.scores.fde_pm),
         ] {
-            if dim.note.contains("待考察") || dim.note.contains("暂未考察") || (dim.score - 6.0).abs() < 0.05 {
+            if dim.score <= 0.05 || dim.note.contains("待考察") || dim.note.contains("暂未考察") {
                 blind_dims.push(name);
             }
         }
@@ -487,11 +494,11 @@ pub async fn analyze_live(
           \"resume_checks\": [{{\"tag\": \"亮点|存疑|矛盾\", \"point\": \"简洁结论(<=20字)\", \"evidence\": \"依据(<=40字)\"}}],\n\
           \"next_questions\": [{{\"kind\": \"deep_dive|blindspot\", \"category\": \"专业抽检|AI真伪|态度试探|FDE潜质|诚实度\", \"question\": \"直接可问出口的短句\", \"why\": \"想测什么(<=20字)\", \"watch_for\": \"绿旗：...｜红旗：...\"}}],\n\
           \"scores\": {{\n\
-            \"tech_base\": {{\"score\": 6, \"note\": \"短评\"}},\n\
-            \"ai_leverage\": {{\"score\": 6, \"note\": \"短评\"}},\n\
-            \"coachable\": {{\"score\": 6, \"note\": \"短评\"}},\n\
-            \"grit\": {{\"score\": 6, \"note\": \"短评\"}},\n\
-            \"fde_pm\": {{\"score\": 6, \"note\": \"短评\"}}\n\
+            \"tech_base\": {{\"score\": 0, \"note\": \"短评（未考察填0）\"}},\n\
+            \"ai_leverage\": {{\"score\": 0, \"note\": \"短评（未考察填0）\"}},\n\
+            \"coachable\": {{\"score\": 0, \"note\": \"短评（未考察填0）\"}},\n\
+            \"grit\": {{\"score\": 0, \"note\": \"短评（未考察填0）\"}},\n\
+            \"fde_pm\": {{\"score\": 0, \"note\": \"短评（未考察填0）\"}}\n\
           }},\n\
           \"verdict\": \"强烈推荐|重点推进|继续追问|谨慎/淘汰\",\n\
           \"verdict_reason\": \"一句话定性理由\"\n\
@@ -588,9 +595,9 @@ pub async fn parse_resume_ai(
     let (prompt, add_dir) = if is_scanned && cfg.analyzer_backend == "agy" && pdf_path.is_file() {
         (
             format!(
-                "请先调用 `read_file` 阅读扫描版简历 PDF：{}，识别全部文字并生成面试速查手卡。\n\n{}\n\n\
+                "请先调用 `read_file` 阅读扫描版简历 PDF：{}，识别全部文字并生成面试速查手卡与五维初评参考分（简历有证据的给1-10分，简历完全未体现的维度 score 填 0 且 note 填「简历未体现」）。\n\n{}\n\n\
                 只输出合法 JSON：\n\
-                {{\"resume_text\":\"完整正文\",\"name\":\"姓名\",\"age\":\"24岁\",\"tier\":\"S|A+|A|A-|B+|B|B-|C\",\"role_tag\":\"6-10字标签\",\"summary\":\"2-3句摘要\",\"focus_points\":[\"核查1\",\"核查2\",\"核查3\"],\"starter_questions\":[\"问题1\",\"问题2\",\"问题3\"]}}",
+                {{\"resume_text\":\"完整正文\",\"name\":\"姓名\",\"age\":\"24岁\",\"tier\":\"S|A+|A|A-|B+|B|B-|C\",\"role_tag\":\"6-10字标签\",\"summary\":\"2-3句摘要\",\"focus_points\":[\"核查1\",\"核查2\",\"核查3\"],\"starter_questions\":[\"问题1\",\"问题2\",\"问题3\"],\"scores\":{{\"tech_base\":{{\"score\":7.5,\"note\":\"依据\"}},\"ai_leverage\":{{\"score\":0,\"note\":\"简历未体现\"}},\"coachable\":{{\"score\":0,\"note\":\"待面试考察\"}},\"grit\":{{\"score\":0,\"note\":\"待面试考察\"}},\"fde_pm\":{{\"score\":0,\"note\":\"待面试考察\"}}}}}}",
                 pdf_path.display(),
                 rubric_txt
             ),
@@ -600,9 +607,9 @@ pub async fn parse_resume_ai(
         let excerpt: String = cand.resume_text.chars().take(16000).collect();
         (
             format!(
-                "请根据以下简历全文与招聘标准，提炼结构化面试速查手卡。\n\n{}\n\n【简历原文】\n{}\n\n\
+                "请根据以下简历全文与招聘标准，提炼结构化面试速查手卡与五维初评参考分（简历有事实依据的给1-10分，简历未体现的维度 score 填 0 且 note 填「简历未体现」）。\n\n{}\n\n【简历原文】\n{}\n\n\
                 只输出合法 JSON：\n\
-                {{\"name\":\"姓名\",\"age\":\"年龄\",\"tier\":\"S|A+|A|A-|B+|B|B-|C\",\"role_tag\":\"6-10字标签\",\"summary\":\"2-3句摘要\",\"focus_points\":[\"核查1\",\"核查2\",\"核查3\"],\"starter_questions\":[\"问题1\",\"问题2\",\"问题3\"]}}",
+                {{\"name\":\"姓名\",\"age\":\"年龄\",\"tier\":\"S|A+|A|A-|B+|B|B-|C\",\"role_tag\":\"6-10字标签\",\"summary\":\"2-3句摘要\",\"focus_points\":[\"核查1\",\"核查2\",\"核查3\"],\"starter_questions\":[\"问题1\",\"问题2\",\"问题3\"],\"scores\":{{\"tech_base\":{{\"score\":7.5,\"note\":\"依据\"}},\"ai_leverage\":{{\"score\":0,\"note\":\"简历未体现\"}},\"coachable\":{{\"score\":0,\"note\":\"待面试考察\"}},\"grit\":{{\"score\":0,\"note\":\"待面试考察\"}},\"fde_pm\":{{\"score\":0,\"note\":\"待面试考察\"}}}}}}",
                 rubric_txt, excerpt
             ),
             None,
@@ -632,6 +639,16 @@ pub async fn parse_resume_ai(
             .unwrap_or_default()
     };
 
+    let def_scores = FiveScores::default();
+    let sv = &val["scores"];
+    let scores = FiveScores {
+        tech_base: read_dim(sv, "tech_base", &def_scores.tech_base),
+        ai_leverage: read_dim(sv, "ai_leverage", &def_scores.ai_leverage),
+        coachable: read_dim(sv, "coachable", &def_scores.coachable),
+        grit: read_dim(sv, "grit", &def_scores.grit),
+        fde_pm: read_dim(sv, "fde_pm", &def_scores.fde_pm),
+    };
+
     Ok(ParsedResumeMeta {
         name: val["name"].as_str().unwrap_or(&cand.name).trim().to_string(),
         age: val["age"].as_str().unwrap_or(&cand.age).trim().to_string(),
@@ -641,6 +658,7 @@ pub async fn parse_resume_ai(
         focus_points: to_vec("focus_points"),
         starter_questions: to_vec("starter_questions"),
         resume_text: val["resume_text"].as_str().map(|s| s.trim().to_string()),
+        scores,
     })
 }
 

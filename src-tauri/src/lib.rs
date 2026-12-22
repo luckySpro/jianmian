@@ -13,7 +13,7 @@ use asr::AsrManager;
 use base64::Engine as _;
 use cli_detect::CliToolStatus;
 use config::AppConfig;
-use domain::{Candidate, Position, RadarSignal, Rubric, ScoreTrail, VetoCheck};
+use domain::{Candidate, JjDimScore, Position, RadarSignal, Rubric, ScoreTrail, VetoCheck};
 use engine::{AnalysisResult, ParsedResumeMeta};
 use jj_client::{JjLibraryAskResult, JjLibrarySummary, JjMeInfo};
 use serde::Serialize;
@@ -223,13 +223,52 @@ struct JjResumeMatchResult {
     verdict: String,
     summary: String,
     signals: Vec<RadarSignal>,
+    dim_scores: Vec<JjDimScore>,
     jj_assessment_json: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct JjInterviewAssessResult {
     trail: ScoreTrail,
+    dim_scores: Vec<JjDimScore>,
     report_md: String,
+}
+
+fn extract_jj_dim_scores(result: &serde_json::Value) -> Vec<JjDimScore> {
+    let mut out = Vec::new();
+    let arr = result["dimensions"]
+        .as_array()
+        .or_else(|| result["competencies"].as_array())
+        .or_else(|| result["items"].as_array());
+    if let Some(items) = arr {
+        for it in items {
+            let name = it["name"]
+                .as_str()
+                .or_else(|| it["dimension"].as_str())
+                .or_else(|| it["code"].as_str())
+                .unwrap_or("")
+                .trim();
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(sc) = it["score"].as_f64().or_else(|| it["weighted_score"].as_f64()) {
+                let note = it["evidence"]
+                    .as_str()
+                    .or_else(|| it["reason"].as_str())
+                    .or_else(|| it["note"].as_str())
+                    .or_else(|| it["level"].as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                out.push(JjDimScore {
+                    name: name.to_string(),
+                    score: sc,
+                    note,
+                });
+            }
+        }
+    }
+    out
 }
 
 #[tauri::command]
@@ -348,11 +387,13 @@ async fn cmd_jj_resume_match(
             }
         }
     }
+    let dim_scores = extract_jj_dim_scores(&result);
     Ok(JjResumeMatchResult {
         score,
         verdict,
         summary,
         signals,
+        dim_scores,
         jj_assessment_json: result,
     })
 }
@@ -429,7 +470,12 @@ async fn cmd_jj_interview_assess(
         .unwrap_or("")
         .to_string();
 
-    Ok(JjInterviewAssessResult { trail, report_md })
+    let dim_scores = extract_jj_dim_scores(&data["result"]);
+    Ok(JjInterviewAssessResult {
+        trail,
+        dim_scores,
+        report_md,
+    })
 }
 
 #[tauri::command]

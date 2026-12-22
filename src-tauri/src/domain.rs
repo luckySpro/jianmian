@@ -52,7 +52,7 @@ pub struct FiveScores {
 impl Default for FiveScores {
     fn default() -> Self {
         let def = || DimensionScore {
-            score: 6.0,
+            score: 0.0,
             note: "待考察".to_string(),
         };
         Self {
@@ -97,6 +97,14 @@ pub struct RadarSignal {
 pub struct VetoCheck {
     pub name: String,
     pub status: String, // "pending" | "pass" | "fail"
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JjDimScore {
+    pub name: String,
+    pub score: f64,
     #[serde(default)]
     pub note: String,
 }
@@ -151,6 +159,12 @@ pub struct Candidate {
     /// 面前初筛分 → 面后终评分演变轨迹
     #[serde(default)]
     pub score_trail: Option<ScoreTrail>,
+    /// 当前评分来源标注（如 "简历初评" / "实时分析 · agy" / "jj-core 初筛" / "jj-core 引擎重算" / "手动微调"）
+    #[serde(default)]
+    pub score_source: String,
+    /// jj-core 返回的岗位专属动态维度评分（有值时右侧优先展示）
+    #[serde(default)]
+    pub jj_dim_scores: Vec<JjDimScore>,
 }
 
 fn rubric_path() -> Result<PathBuf, String> {
@@ -267,6 +281,8 @@ pub fn demo_candidates() -> Vec<Candidate> {
             ],
             jj_assessment_json: None,
             score_trail: None,
+            score_source: "演示样例".to_string(),
+            jj_dim_scores: vec![],
         },
         Candidate {
             id: "demo-2".to_string(),
@@ -309,6 +325,8 @@ pub fn demo_candidates() -> Vec<Candidate> {
             ],
             jj_assessment_json: None,
             score_trail: None,
+            score_source: "演示样例".to_string(),
+            jj_dim_scores: vec![],
         },
     ]
 }
@@ -390,6 +408,8 @@ pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
         veto_checks: vec![],
         jj_assessment_json: None,
         score_trail: None,
+        score_source: String::new(),
+        jj_dim_scores: vec![],
     };
 
     let mut list = load_candidates()?;
@@ -483,6 +503,8 @@ pub fn create_candidate(
         veto_checks: vec![],
         jj_assessment_json: None,
         score_trail: None,
+        score_source: String::new(),
+        jj_dim_scores: vec![],
     };
     let mut list = load_candidates()?;
     list.insert(0, cand.clone());
@@ -693,6 +715,8 @@ pub fn create_candidate_in_position(
         veto_checks: vec![],
         jj_assessment_json: None,
         score_trail: None,
+        score_source: String::new(),
+        jj_dim_scores: vec![],
     };
     let mut list = load_positions()?;
     let target = list
@@ -773,6 +797,8 @@ pub fn import_resume_pdf_to_position(
         veto_checks: vec![],
         jj_assessment_json: None,
         score_trail: None,
+        score_source: String::new(),
+        jj_dim_scores: vec![],
     };
 
     let mut list = load_positions()?;

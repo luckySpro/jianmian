@@ -39,12 +39,18 @@ enum CellVal {
 
 fn avg_score(c: &Candidate) -> f64 {
     let s = &c.scores;
-    ((s.tech_base.score
-        + s.ai_leverage.score
-        + s.coachable.score
-        + s.grit.score
-        + s.fde_pm.score) as f64)
-        / 5.0
+    let vals = [
+        s.tech_base.score,
+        s.ai_leverage.score,
+        s.coachable.score,
+        s.grit.score,
+        s.fde_pm.score,
+    ];
+    let rated: Vec<f64> = vals.into_iter().filter(|&v| v > 0.05).map(|v| v as f64).collect();
+    if rated.is_empty() {
+        return 0.0;
+    }
+    rated.iter().sum::<f64>() / rated.len() as f64
 }
 
 fn xml_escape(s: &str) -> String {

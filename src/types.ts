@@ -95,6 +95,12 @@ export interface DimensionScore {
   note: string;
 }
 
+export interface JjDimScore {
+  name: string;
+  score: number;
+  note: string;
+}
+
 export interface FiveScores {
   tech_base: DimensionScore;
   ai_leverage: DimensionScore;
@@ -151,6 +157,8 @@ export interface Candidate {
   veto_checks?: VetoCheck[];
   jj_assessment_json?: unknown;
   score_trail?: ScoreTrail | null;
+  score_source?: string;
+  jj_dim_scores?: JjDimScore[];
 }
 
 export type ExportFormat = "md" | "docx" | "xlsx" | "pdf";
@@ -189,6 +197,7 @@ export interface ParsedResumeMeta {
   focus_points: string[];
   starter_questions: string[];
   resume_text?: string | null;
+  scores?: FiveScores;
 }
 
 export interface VoiceprintSummary {
