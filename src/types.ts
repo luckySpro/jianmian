@@ -1,3 +1,14 @@
+export interface ModelOption {
+  id: string;
+  label: string;
+}
+
+export interface ModelList {
+  models: ModelOption[];
+  recommended: string;
+  note: string;
+}
+
 export interface CliToolStatus {
   id: string;
   name: string;
@@ -20,6 +31,9 @@ export interface AppConfig {
   dashscope_api_key: string;
   dashscope_asr_model: string;
   speaker_threshold: number;
+  qwen_fallback_enabled: boolean;
+  qwen_text_model: string;
+  qwen_audio_model: string;
   auto_analyze_interval_sec: number;
   audio_chunk_sec: number;
   audio_analysis_enabled: boolean;
@@ -226,9 +240,15 @@ export interface CleanedTurn {
   ts_hint?: string;
 }
 
+export interface FinalReport {
+  report_md: string;
+  fallback_note: string;
+}
+
 export interface AudioReconstructResult {
   signals: RadarSignal[];
   utterances: Utterance[];
+  fallback_note: string;
 }
 
 export interface AudioSlicePayload {

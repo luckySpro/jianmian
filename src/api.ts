@@ -12,10 +12,12 @@ import type {
   Candidate,
   CliToolStatus,
   ExportFormat,
+  FinalReport,
   JjDimScore,
   JjLibraryAskResult,
   JjLibrarySummary,
   JjMeInfo,
+  ModelList,
   ParsedResumeMeta,
   Position,
   RadarSignal,
@@ -53,6 +55,24 @@ export async function detectLocalClis(): Promise<CliToolStatus[]> {
   ];
 }
 
+export async function listModels(cfg: AppConfig): Promise<ModelList> {
+  if (isTauri()) return invoke<ModelList>("cmd_list_models", { cfg });
+  const demo: Record<string, string[]> = {
+    agy: ["gemini-4-hydrogen-medium", "gemini-4-carbon-medium", "gemini-3.8-flash-medium"],
+    claude: ["sonnet", "opus", "haiku"],
+    codex: ["gpt-6.3-astra", "gpt-6.2-sol"],
+    gemini: ["auto", "pro", "flash"],
+    ollama: ["qwen3:8b"],
+    openai_compatible: ["gpt-4o-mini"],
+  };
+  const ids = demo[cfg.analyzer_backend] ?? [];
+  return {
+    models: ids.map((id) => ({ id, label: id })),
+    recommended: ids[0] ?? "",
+    note: "浏览器演示列表，桌面端会读取所选引擎的实际模型",
+  };
+}
+
 export async function loadConfig(): Promise<AppConfig> {
   if (isTauri()) return invoke<AppConfig>("cmd_load_config");
   const raw = localStorage.getItem("ic_config");
@@ -69,6 +89,9 @@ export async function loadConfig(): Promise<AppConfig> {
     dashscope_api_key: "",
     dashscope_asr_model: "paraformer-realtime-v2",
     speaker_threshold: 0.4,
+    qwen_fallback_enabled: true,
+    qwen_text_model: "qwen3.7-plus",
+    qwen_audio_model: "qwen3.8-omni-flash",
     auto_analyze_interval_sec: 15,
     audio_chunk_sec: 90,
     audio_analysis_enabled: true,
@@ -526,9 +549,9 @@ export async function generateFinalReport(
   cfg: AppConfig,
   candidate: Candidate,
   rubric: Rubric
-): Promise<string> {
+): Promise<FinalReport> {
   if (!isTauri()) throw new Error("请在桌面端窗口中生成终评报告");
-  return invoke<string>("cmd_generate_final_report", { cfg, candidate, rubric });
+  return invoke<FinalReport>("cmd_generate_final_report", { cfg, candidate, rubric });
 }
 
 export async function analyzeAudioFile(
