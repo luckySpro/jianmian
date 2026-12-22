@@ -83,6 +83,7 @@ const detectingCli = ref(false);
 const parsingJd = ref(false);
 const optimizingJd = ref(false);
 const testingJj = ref(false);
+const recalculatingJj = ref(false);
 const jjMe = ref<JjMeInfo | null>(null);
 const jjStatusText = ref("");
 const kbModalOpen = ref(false);
@@ -436,8 +437,8 @@ function formatDimScore(score: number): string {
   return score > 0.05 ? score.toFixed(1) : "待评";
 }
 
-function avgScore(c: Candidate): string {
-  const s = c.scores;
+function avgFiveNum(s?: Candidate["scores"] | null): number | null {
+  if (!s) return null;
   const vals = [
     s.tech_base.score,
     s.ai_leverage.score,
@@ -445,8 +446,28 @@ function avgScore(c: Candidate): string {
     s.grit.score,
     s.fde_pm.score,
   ].filter((v) => v > 0.05);
-  if (!vals.length) return "待评";
-  return (vals.reduce((acc, v) => acc + v, 0) / vals.length).toFixed(1);
+  if (!vals.length) return null;
+  return vals.reduce((acc, v) => acc + v, 0) / vals.length;
+}
+
+function avgScore(c: Candidate): string {
+  const v = avgFiveNum(c.scores);
+  return v === null ? "待评" : v.toFixed(1);
+}
+
+function scoreDeltaInfo(c: Candidate): { from: string; to: string; diff: number; label: string } | null {
+  if (!c.initial_scores || c.score_source === "简历初评") return null;
+  const from = avgFiveNum(c.initial_scores);
+  const to = avgFiveNum(c.scores);
+  if (from === null || to === null) return null;
+  const diff = Number((to - from).toFixed(1));
+  const sign = diff > 0 ? "+" : "";
+  return {
+    from: from.toFixed(1),
+    to: to.toFixed(1),
+    diff,
+    label: `${sign}${diff.toFixed(1)}`,
+  };
 }
 
 function openJjSettings() {
@@ -656,6 +677,10 @@ async function runLiveAnalysis(silent = false) {
       elapsedSec.value
     );
     const c = currentCand.value;
+    // 若尚未记录简历初评基准分，且之前已有评分，先保留一份基准以便对照涨跌
+    if (!c.initial_scores && avgFiveNum(c.scores) !== null) {
+      c.initial_scores = JSON.parse(JSON.stringify(c.scores));
+    }
     c.progress_summary = res.progress_summary || c.progress_summary;
     c.verdict = res.verdict || c.verdict;
     c.scores = res.scores;
@@ -720,6 +745,7 @@ async function parseCandidateInPosition(pos: Position, cand: Candidate, silent =
         s.fde_pm.score > 0.05;
       if (hasAny) {
         cand.scores = s;
+        cand.initial_scores = JSON.parse(JSON.stringify(s));
         cand.score_source = "简历初评";
       }
     }
@@ -839,6 +865,36 @@ async function runKbAsk() {
     showToast(`知识库查证失败：${String(e)}`);
   } finally {
     kbAsking.value = false;
+  }
+}
+
+async function runJjLiveRecalc() {
+  if (!config.value || !currentPos.value || !currentCand.value || recalculatingJj.value) return;
+  if (!jjReady.value) {
+    showToast("请先在「全局设置 → 鉴见平台 jj-core」启用并填写 API Key");
+    return;
+  }
+  if (!currentPos.value.jj_profile_json) {
+    showToast("当前岗位尚未生成 v2 岗位画像，请先到「岗位列表 / JD」点 AI 自动拆解");
+    return;
+  }
+  recalculatingJj.value = true;
+  try {
+    const res = await jjInterviewAssess(config.value, currentPos.value, currentCand.value);
+    currentCand.value.score_trail = res.trail;
+    if (res.dim_scores?.length) {
+      currentCand.value.jj_dim_scores = res.dim_scores;
+    }
+    currentCand.value.score_source = "jj-core 实时重算";
+    if (res.trail.decision) currentCand.value.verdict = res.trail.decision;
+    await persistAllPositions();
+    showToast(
+      `jj-core 已按当前对话重算（${res.trail.from_score.toFixed(1)} → ${res.trail.to_score.toFixed(1)}）`
+    );
+  } catch (e) {
+    showToast(`jj-core 重算失败：${String(e)}`);
+  } finally {
+    recalculatingJj.value = false;
   }
 }
 
@@ -1457,7 +1513,7 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.8.2</span>
+        <span class="brand-ver">v0.8.3</span>
       </div>
 
       <div class="tree-head">
@@ -1830,21 +1886,39 @@ onBeforeUnmount(() => {
               </div>
               <span class="verdict-pill">{{ currentCand.verdict }}</span>
             </div>
+            <div v-if="scoreDeltaInfo(currentCand)" class="delta-box num" :class="{ up: (scoreDeltaInfo(currentCand)?.diff ?? 0) > 0, down: (scoreDeltaInfo(currentCand)?.diff ?? 0) < 0 }">
+              简历初评 <b>{{ scoreDeltaInfo(currentCand)?.from }}</b> → 实时 <b>{{ scoreDeltaInfo(currentCand)?.to }}</b>
+              <span class="delta-tag">{{ scoreDeltaInfo(currentCand)?.label }}</span>
+            </div>
             <div v-if="currentCand.score_trail" class="trail-box num">
-              初筛 <b>{{ currentCand.score_trail.from_score.toFixed(1) }}</b> → 终评 <b>{{ currentCand.score_trail.to_score.toFixed(1) }}</b>
+              初筛 <b>{{ currentCand.score_trail.from_score.toFixed(1) }}</b> → 实测 <b>{{ currentCand.score_trail.to_score.toFixed(1) }}</b>
               <span v-if="currentCand.score_trail.cleared.length"> · 已消疑 {{ currentCand.score_trail.cleared.length }} 项</span>
             </div>
             <p v-if="currentCand.progress_summary" class="muted-sm" style="margin-top:-10px;">
               {{ currentCand.progress_summary }}
             </p>
 
-            <!-- jj-core 动态岗位维度评分（开启 jj-core 后按岗位画像自动生成） -->
-            <div v-if="currentCand.jj_dim_scores?.length" class="jj-dims-box num">
-              <div class="section-cap" style="margin-bottom:6px;display:flex;justify-content:space-between;">
-                <span>jj-core 岗位维度评分</span>
-                <span class="v2-badge">v2</span>
+            <!-- jj-core 动态岗位维度评分（开启 jj-core 后按岗位画像自动生成，支持面试中途按对话重算） -->
+            <div v-if="currentCand.jj_dim_scores?.length || (jjReady && currentPos?.jj_profile_json)" class="jj-dims-box num">
+              <div class="section-cap" style="margin-bottom:4px;display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <span style="display:inline-flex;align-items:center;gap:5px;">
+                  <span>jj-core 岗位维度</span>
+                  <span class="v2-badge">v2</span>
+                </span>
+                <button
+                  v-if="jjReady && currentPos?.jj_profile_json"
+                  class="btn-tiny"
+                  :disabled="recalculatingJj"
+                  title="结合当前已产生的面试对话，让 jj-core 引擎重新计算各维度分与演变轨迹"
+                  @click="runJjLiveRecalc"
+                >
+                  {{ recalculatingJj ? "重算中…" : "按对话重算" }}
+                </button>
               </div>
-              <div v-for="(d, di) in currentCand.jj_dim_scores" :key="di" class="jj-dim-row">
+              <div v-if="!currentCand.jj_dim_scores?.length" class="muted-xs">
+                点击右上角「按对话重算」或「AI 解析简历」即可生成本岗位动态维度分
+              </div>
+              <div v-for="(d, di) in currentCand.jj_dim_scores ?? []" :key="di" class="jj-dim-row">
                 <div class="metric-top">
                   <span class="truncate" :title="d.name">{{ d.name }}</span>
                   <b>{{ d.score.toFixed(1) }}</b>
@@ -2387,7 +2461,7 @@ onBeforeUnmount(() => {
               <span><kbd>⌘ / Ctrl + Shift + H</kbd> 切换伴随浮窗</span>
               <span><kbd>⌘ / Ctrl + K</kbd> 搜索候选人</span>
             </div>
-            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.2</div>
+            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.3</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
@@ -3133,4 +3207,15 @@ kbd {
 }
 .jj-cap-card.ok { border-color: color-mix(in srgb, var(--live) 35%, var(--border)); }
 .jj-cap-head { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-1); }
+.delta-box {
+  font-size: 12px; color: var(--text-2); background: var(--surface); border: 1px solid var(--border);
+  padding: 6px 10px; border-radius: 8px; margin-top: -10px;
+  display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+}
+.delta-tag {
+  margin-left: auto; font-weight: 700; padding: 0 6px; border-radius: 99px; font-size: 11px;
+  background: var(--surface-2); color: var(--text-2);
+}
+.delta-box.up .delta-tag { background: var(--live-soft); color: var(--live); }
+.delta-box.down .delta-tag { background: var(--danger-soft); color: var(--danger); }
 </style>

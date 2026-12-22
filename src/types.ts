@@ -159,6 +159,7 @@ export interface Candidate {
   score_trail?: ScoreTrail | null;
   score_source?: string;
   jj_dim_scores?: JjDimScore[];
+  initial_scores?: FiveScores | null;
 }
 
 export type ExportFormat = "md" | "docx" | "xlsx" | "pdf";

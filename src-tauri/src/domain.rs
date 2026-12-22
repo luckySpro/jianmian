@@ -165,6 +165,9 @@ pub struct Candidate {
     /// jj-core 返回的岗位专属动态维度评分（有值时右侧优先展示）
     #[serde(default)]
     pub jj_dim_scores: Vec<JjDimScore>,
+    /// 简历初评基准分快照（面试中实时重计后保留对照，用于展示「初评 → 实时」涨跌）
+    #[serde(default)]
+    pub initial_scores: Option<FiveScores>,
 }
 
 fn rubric_path() -> Result<PathBuf, String> {
@@ -283,6 +286,7 @@ pub fn demo_candidates() -> Vec<Candidate> {
             score_trail: None,
             score_source: "演示样例".to_string(),
             jj_dim_scores: vec![],
+            initial_scores: None,
         },
         Candidate {
             id: "demo-2".to_string(),
@@ -327,6 +331,7 @@ pub fn demo_candidates() -> Vec<Candidate> {
             score_trail: None,
             score_source: "演示样例".to_string(),
             jj_dim_scores: vec![],
+            initial_scores: None,
         },
     ]
 }
@@ -410,6 +415,7 @@ pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
         score_trail: None,
         score_source: String::new(),
         jj_dim_scores: vec![],
+        initial_scores: None,
     };
 
     let mut list = load_candidates()?;
@@ -505,6 +511,7 @@ pub fn create_candidate(
         score_trail: None,
         score_source: String::new(),
         jj_dim_scores: vec![],
+        initial_scores: None,
     };
     let mut list = load_candidates()?;
     list.insert(0, cand.clone());
@@ -717,6 +724,7 @@ pub fn create_candidate_in_position(
         score_trail: None,
         score_source: String::new(),
         jj_dim_scores: vec![],
+        initial_scores: None,
     };
     let mut list = load_positions()?;
     let target = list
@@ -799,6 +807,7 @@ pub fn import_resume_pdf_to_position(
         score_trail: None,
         score_source: String::new(),
         jj_dim_scores: vec![],
+        initial_scores: None,
     };
 
     let mut list = load_positions()?;

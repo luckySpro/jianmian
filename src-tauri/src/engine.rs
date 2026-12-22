@@ -320,21 +320,27 @@ fn build_system_prompt(cand: &Candidate, rubric: &Rubric) -> String {
 
 fn read_dim(v: &Value, key: &str, fallback: &DimensionScore) -> DimensionScore {
     let obj = &v[key];
-    let score = obj["score"]
-        .as_f64()
-        .map(|x| {
-            if x <= 0.05 {
-                0.0
+    let raw_score = obj["score"].as_f64();
+    let score = match raw_score {
+        Some(x) if x <= 0.05 => {
+            // 若本轮未聊到返回 0，保留已有的简历初评/上轮实测基准分，不被归零抹掉
+            if fallback.score > 0.05 {
+                fallback.score
             } else {
-                (x as f32).clamp(1.0, 10.0)
+                0.0
             }
-        })
-        .unwrap_or(fallback.score);
-    let note = obj["note"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&fallback.note)
-        .to_string();
+        }
+        Some(x) => (x as f32).clamp(1.0, 10.0),
+        None => fallback.score,
+    };
+    let note = match raw_score {
+        Some(x) if x <= 0.05 && fallback.score > 0.05 => fallback.note.clone(),
+        _ => obj["note"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&fallback.note)
+            .to_string(),
+    };
     DimensionScore { score, note }
 }
 
@@ -485,9 +491,26 @@ pub async fn analyze_live(
         txt
     };
 
+    let fmt_dim = |label: &str, d: &DimensionScore| -> String {
+        if d.score > 0.05 {
+            format!("- {label}: {:.1} ({})", d.score, d.note)
+        } else {
+            format!("- {label}: 待评")
+        }
+    };
+    let baseline_block = format!(
+        "\n\n【当前评分基准（来自简历初评或上轮实测，请在对话中动态重计）】\n{}\n{}\n{}\n{}\n{}\n\
+        重计规则：对话中已验证的维度请结合实测表现果断加减分并更新简短依据（实测更强就加分，露馅/注水就扣分）；本轮尚未聊到的维度请保留基准分（原待评填 0）。",
+        fmt_dim("专业底子", &cand.scores.tech_base),
+        fmt_dim("AI 提效", &cand.scores.ai_leverage),
+        fmt_dim("可塑性", &cand.scores.coachable),
+        fmt_dim("抗压吃苦", &cand.scores.grit),
+        fmt_dim("FDE 潜质", &cand.scores.fde_pm),
+    );
+
     let sys = build_system_prompt(cand, rubric);
     let user = format!(
-        "{stage_hint}{asked_block}{blindspot_block}{strategy_block}\n\n以下是实时面试逐字稿：\n{transcript}{audio_notes}\n\n\
+        "{stage_hint}{baseline_block}{asked_block}{blindspot_block}{strategy_block}\n\n以下是实时面试逐字稿：\n{transcript}{audio_notes}\n\n\
         请严格输出如下 JSON：\n\
         {{\n\
           \"progress_summary\": \"一句话总结当前聊到哪、整体印象\",\n\
