@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  ImportBatchResult,
   AnalysisResult,
   AppConfig,
   AsrEventPayload,
@@ -134,18 +135,24 @@ export async function createCandidateInPosition(
   });
 }
 
+/** 可导入的简历格式，需与 Rust 端 extract_resume_text 保持一致 */
+export const RESUME_EXTENSIONS = ["pdf", "docx", "doc", "md", "markdown"];
+
+export const isResumeFile = (path: string) =>
+  RESUME_EXTENSIONS.includes(path.split(".").pop()?.toLowerCase() ?? "");
+
 export async function pickAndImportResumesToPosition(
   positionId: string
-): Promise<Candidate[]> {
-  if (!isTauri()) throw new Error("请在桌面端窗口中选择本地 PDF 简历");
+): Promise<ImportBatchResult> {
+  if (!isTauri()) throw new Error("请在桌面端窗口中选择本地简历文件");
   const selected = await open({
     multiple: true,
-    filters: [{ name: "PDF 简历（支持多选）", extensions: ["pdf"] }],
+    filters: [{ name: "简历 PDF / Word / Markdown（支持多选）", extensions: RESUME_EXTENSIONS }],
   });
-  if (!selected) return [];
+  if (!selected) return { added: [], failed: [] };
   const filePaths = Array.isArray(selected) ? selected : [selected];
-  if (!filePaths.length) return [];
-  return invoke<Candidate[]>("cmd_import_resumes_batch", {
+  if (!filePaths.length) return { added: [], failed: [] };
+  return invoke<ImportBatchResult>("cmd_import_resumes_batch", {
     positionId,
     filePaths,
   });
@@ -154,9 +161,9 @@ export async function pickAndImportResumesToPosition(
 export async function importResumesFromPaths(
   positionId: string,
   filePaths: string[]
-): Promise<Candidate[]> {
-  if (!isTauri() || !filePaths.length) return [];
-  return invoke<Candidate[]>("cmd_import_resumes_batch", {
+): Promise<ImportBatchResult> {
+  if (!isTauri() || !filePaths.length) return { added: [], failed: [] };
+  return invoke<ImportBatchResult>("cmd_import_resumes_batch", {
     positionId,
     filePaths,
   });
@@ -223,10 +230,10 @@ export async function pickAndReplaceCandidatePdf(
   positionId: string,
   candidateId: string
 ): Promise<Candidate | null> {
-  if (!isTauri()) throw new Error("请在桌面端替换简历 PDF");
+  if (!isTauri()) throw new Error("请在桌面端替换简历");
   const selected = await open({
     multiple: false,
-    filters: [{ name: "PDF 简历", extensions: ["pdf"] }],
+    filters: [{ name: "简历 PDF / Word / Markdown", extensions: RESUME_EXTENSIONS }],
   });
   if (typeof selected === "string" && selected) {
     return invoke<Candidate>("cmd_replace_candidate_pdf", {
@@ -334,10 +341,10 @@ export async function createCandidate(
 }
 
 export async function pickAndImportResumePdf(): Promise<Candidate | null> {
-  if (!isTauri()) throw new Error("请在桌面端窗口中选择本地 PDF 简历");
+  if (!isTauri()) throw new Error("请在桌面端窗口中选择本地简历文件");
   const selected = await open({
     multiple: false,
-    filters: [{ name: "PDF 简历", extensions: ["pdf"] }],
+    filters: [{ name: "简历 PDF / Word / Markdown", extensions: RESUME_EXTENSIONS }],
   });
   if (typeof selected === "string" && selected) {
     return invoke<Candidate>("cmd_import_resume_pdf", { filePath: selected });
@@ -372,7 +379,7 @@ export async function pickJdFile(): Promise<{ path: string; text: string } | nul
   if (!isTauri()) throw new Error("请在桌面端选择本地岗位文件");
   const selected = await open({
     multiple: false,
-    filters: [{ name: "岗位需求文件", extensions: ["txt", "md", "pdf", "json"] }],
+    filters: [{ name: "岗位需求文件", extensions: ["txt", "md", "markdown", "docx", "doc", "pdf", "json"] }],
   });
   if (typeof selected === "string" && selected) {
     const text = await invoke<string>("cmd_read_jd_file", { filePath: selected });

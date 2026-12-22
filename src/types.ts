@@ -148,6 +148,7 @@ export interface Candidate {
   signals: RadarSignal[];
   utterances: Utterance[];
   resume_text: string;
+  /** 简历原件路径，可能是 PDF / Word / Markdown */
   resume_pdf: string;
   progress_summary: string;
   final_report: string;
@@ -160,6 +161,12 @@ export interface Candidate {
   score_source?: string;
   jj_dim_scores?: JjDimScore[];
   initial_scores?: FiveScores | null;
+}
+
+export interface ImportBatchResult {
+  added: Candidate[];
+  /** 未能导入的文件及原因 */
+  failed: string[];
 }
 
 export type ExportFormat = "md" | "docx" | "xlsx" | "pdf";

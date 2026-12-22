@@ -27,3 +27,6 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+cfb = "0.14"
+quick-xml = "0.42"
+encoding_rs = "0.8"
