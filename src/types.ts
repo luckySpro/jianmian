@@ -1,3 +1,14 @@
+export interface ModelOption {
+  id: string;
+  label: string;
+}
+
+export interface ModelList {
+  models: ModelOption[];
+  recommended: string;
+  note: string;
+}
+
 export interface CliToolStatus {
   id: string;
   name: string;

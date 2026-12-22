@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   analyzeAudioFile,
   analyzeLive,
@@ -22,6 +22,7 @@ import {
   jjJdParse,
   jjListLibraries,
   jjResumeMatch,
+  listModels,
   loadConfig,
   loadPositions,
   openFileInOs,
@@ -55,6 +56,8 @@ import type {
   JjLibraryAskResult,
   JjLibrarySummary,
   JjMeInfo,
+  ModelList,
+  ModelOption,
   Position,
   Rubric,
   VoiceprintSummary,
@@ -1155,10 +1158,93 @@ async function runTestEngine() {
   }
 }
 
+const emptyModelList = (note = ""): ModelList => ({ models: [], recommended: "", note });
+const engineModels = ref<ModelList>(emptyModelList());
+const openaiModels = ref<ModelList>(emptyModelList());
+const openaiModelManual = ref(false);
+const loadingModels = ref(false);
+const switchingEngine = ref(false);
+let modelListsLoaded = false;
+let engineModelsReq = 0;
+let openaiModelsReq = 0;
+
+/** 已保存的模型不在列表里时仍然显示出来，避免下拉框变成空白 */
+function modelOptions(list: ModelList, current: string): ModelOption[] {
+  if (!current || list.models.some((m) => m.id === current)) return list.models;
+  return [{ id: current, label: `${current}（当前配置，不在列表中）` }, ...list.models];
+}
+
+/** 返回 false 表示期间又发起了新的查询，本次结果已作废 */
+async function loadEngineModels(): Promise<boolean> {
+  if (!config.value) return false;
+  const req = ++engineModelsReq;
+  let list = emptyModelList();
+  // OpenAI 兼容引擎只使用下方单独的模型项
+  if (config.value.analyzer_backend !== "openai_compatible") {
+    loadingModels.value = true;
+    try {
+      list = await listModels(config.value);
+    } catch (e) {
+      list = emptyModelList(`读取模型列表失败：${String(e)}`);
+    }
+  }
+  if (req !== engineModelsReq) return false;
+  engineModels.value = list;
+  loadingModels.value = false;
+  return true;
+}
+
+async function loadOpenaiModels() {
+  if (!config.value) return;
+  const req = ++openaiModelsReq;
+  let list: ModelList;
+  if (!config.value.openai_api_key.trim()) {
+    list = emptyModelList("填写 API Key 后自动获取模型列表");
+  } else {
+    try {
+      list = await listModels({ ...config.value, analyzer_backend: "openai_compatible" });
+    } catch (e) {
+      list = emptyModelList(String(e));
+    }
+  }
+  if (req !== openaiModelsReq) return;
+  openaiModels.value = list;
+  openaiModelManual.value = !!config.value.openai_api_key.trim() && !list.models.length;
+}
+
+function refreshModelLists() {
+  modelListsLoaded = true;
+  return Promise.all([loadEngineModels(), loadOpenaiModels()]);
+}
+
+/** 切换引擎：换成该引擎的可执行路径与模型，避免沿用上一个引擎的配置 */
+async function handleEngineChange() {
+  const cfg = config.value;
+  if (!cfg) return;
+  cfg.custom_cli_path = cliTools.value.find((t) => t.id === cfg.analyzer_backend)?.path ?? "";
+  switchingEngine.value = true;
+  engineModels.value = emptyModelList();
+  if (!(await loadEngineModels())) return;
+  switchingEngine.value = false;
+  if (cfg.analyzer_backend === "openai_compatible") return;
+  const { models, recommended } = engineModels.value;
+  const known = (id: string) => models.some((m) => m.id === id);
+  if (!known(cfg.text_model)) cfg.text_model = recommended;
+  if (!known(cfg.parse_model)) cfg.parse_model = recommended;
+  // 原声复核只支持 agy，其他引擎下保留原值
+  if (cfg.analyzer_backend === "agy" && !known(cfg.audio_model)) cfg.audio_model = recommended;
+}
+
+watch([activeTab, settingsSubTab], () => {
+  if (!modelListsLoaded && config.value && activeTab.value === "settings" && settingsSubTab.value === "models") {
+    void refreshModelLists();
+  }
+});
+
 function pickCliAsBackend(tool: CliToolStatus) {
   if (!config.value || tool.category !== "ai_cli") return;
   config.value.analyzer_backend = tool.id;
-  if (tool.path) config.value.custom_cli_path = tool.path;
+  void handleEngineChange();
   showToast(`已切换主引擎为 ${tool.name}，请点击保存`);
 }
 
@@ -1176,6 +1262,8 @@ async function handleSaveConfig() {
 async function handleResetConfig() {
   config.value = await resetConfig();
   applyTheme(config.value.theme);
+  switchingEngine.value = false;
+  void refreshModelLists();
   showToast("已恢复默认配置");
 }
 
@@ -2430,7 +2518,7 @@ onBeforeUnmount(() => {
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn-mini" @click="handleResetConfig">恢复默认</button>
-            <button class="btn-primary-sm" @click="handleSaveConfig">保存全局设置</button>
+            <button class="btn-primary-sm" :disabled="switchingEngine" @click="handleSaveConfig">保存全局设置</button>
           </div>
         </div>
 
@@ -2450,6 +2538,9 @@ onBeforeUnmount(() => {
             </button>
             <button class="btn-mini" :disabled="testingEngine" @click="runTestEngine">
               {{ testingEngine ? "测试中…" : "测试引擎连通性" }}
+            </button>
+            <button class="btn-mini" :disabled="loadingModels" @click="refreshModelLists">
+              {{ loadingModels ? "读取模型中…" : "刷新模型列表" }}
             </button>
             <button class="btn-mini" @click="runCheckAgyAuth">检测 AGY 登录态</button>
           </div>
@@ -2477,10 +2568,11 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="form-card" style="margin-top: 16px;">
+            <p v-if="engineModels.note" class="muted-xs">{{ engineModels.note }}</p>
             <div class="grid-2">
               <label class="field">
                 <span>主分析引擎</span>
-                <select v-model="config.analyzer_backend">
+                <select v-model="config.analyzer_backend" @change="handleEngineChange">
                   <option value="agy">Antigravity CLI (agy · 双通道与原声推荐)</option>
                   <option value="claude">Claude Code CLI</option>
                   <option value="codex">OpenAI Codex CLI</option>
@@ -2491,31 +2583,48 @@ onBeforeUnmount(() => {
               </label>
               <label class="field">
                 <span>自定义 CLI 可执行路径（可选）</span>
-                <input v-model="config.custom_cli_path" placeholder="留空自动从系统 PATH 解析" />
+                <input v-model="config.custom_cli_path" placeholder="留空自动从系统 PATH 解析" @change="loadEngineModels" />
               </label>
+              <template v-if="config.analyzer_backend !== 'openai_compatible'">
+                <label class="field">
+                  <span>Track A · 实时文字分析模型</span>
+                  <select v-model="config.text_model" :disabled="loadingModels">
+                    <option v-if="!config.text_model" value="" disabled>请选择模型</option>
+                    <option v-for="m in modelOptions(engineModels, config.text_model)" :key="m.id" :value="m.id">{{ m.label }}</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Track B · 原声对照复核模型（仅 agy 引擎可用）</span>
+                  <select v-model="config.audio_model" :disabled="loadingModels || config.analyzer_backend !== 'agy'">
+                    <option v-if="!config.audio_model" value="" disabled>请选择模型</option>
+                    <option v-for="m in modelOptions(engineModels, config.audio_model)" :key="m.id" :value="m.id">{{ m.label }}</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>简历 PDF / 扫描件解析模型</span>
+                  <select v-model="config.parse_model" :disabled="loadingModels">
+                    <option v-if="!config.parse_model" value="" disabled>请选择模型</option>
+                    <option v-for="m in modelOptions(engineModels, config.parse_model)" :key="m.id" :value="m.id">{{ m.label }}</option>
+                  </select>
+                </label>
+              </template>
               <label class="field">
-                <span>Track A · 实时文字分析模型</span>
-                <input v-model="config.text_model" />
-              </label>
-              <label class="field">
-                <span>Track B · 原声对照复核模型（agy）</span>
-                <input v-model="config.audio_model" />
-              </label>
-              <label class="field">
-                <span>简历 PDF / 扫描件解析模型</span>
-                <input v-model="config.parse_model" />
-              </label>
-              <label class="field">
-                <span>OpenAI 兼容模型名（兜底）</span>
-                <input v-model="config.openai_model" />
+                <span>{{ config.analyzer_backend === "openai_compatible" ? "OpenAI 兼容模型" : "OpenAI 兼容模型（兜底）" }}</span>
+                <!-- 部分兼容服务不提供 /models 接口，此时才允许手工填写 -->
+                <input v-if="openaiModelManual" v-model="config.openai_model" />
+                <select v-else v-model="config.openai_model" :disabled="!openaiModels.models.length">
+                  <option v-if="!config.openai_model" value="" disabled>请选择模型</option>
+                  <option v-for="m in modelOptions(openaiModels, config.openai_model)" :key="m.id" :value="m.id">{{ m.label }}</option>
+                </select>
+                <span v-if="openaiModels.note" class="muted-xs">{{ openaiModels.note }}</span>
               </label>
               <label class="field">
                 <span>OpenAI 兼容 Base URL（主 CLI 失败自动兜底）</span>
-                <input v-model="config.openai_base_url" />
+                <input v-model="config.openai_base_url" @change="loadOpenaiModels" />
               </label>
               <label class="field">
                 <span>OpenAI 兼容 API Key</span>
-                <input v-model="config.openai_api_key" type="password" placeholder="sk-..." />
+                <input v-model="config.openai_api_key" type="password" placeholder="sk-..." @change="loadOpenaiModels" />
               </label>
             </div>
           </div>

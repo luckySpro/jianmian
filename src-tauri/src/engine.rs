@@ -41,7 +41,7 @@ fn has_effort_suffix(model: &str) -> bool {
         .any(|suf| lower.ends_with(suf))
 }
 
-fn resolve_bin(cfg: &AppConfig, default_name: &str) -> Result<String, String> {
+pub(crate) fn resolve_bin(cfg: &AppConfig, default_name: &str) -> Result<String, String> {
     if !cfg.custom_cli_path.trim().is_empty() && cfg.analyzer_backend == default_name {
         let p = Path::new(cfg.custom_cli_path.trim());
         if p.is_file() {
@@ -78,7 +78,7 @@ pub fn extract_json_value(raw: &str) -> Result<Value, String> {
     Err(format!("无法从模型输出中解析 JSON，原文片段：{preview}"))
 }
 
-async fn run_command_with_timeout(
+pub(crate) async fn run_command_with_timeout(
     bin: &str,
     args: &[String],
     timeout_sec: u64,

@@ -5,6 +5,7 @@ mod domain;
 mod engine;
 mod export;
 mod jj_client;
+mod models;
 mod storage;
 mod update;
 mod voiceprint;
@@ -25,6 +26,11 @@ use voiceprint::VoiceprintSummary;
 #[tauri::command]
 fn cmd_detect_local_clis() -> Vec<CliToolStatus> {
     cli_detect::detect_local_clis()
+}
+
+#[tauri::command]
+async fn cmd_list_models(cfg: AppConfig) -> Result<models::ModelList, String> {
+    models::list_models(&cfg).await
 }
 
 #[tauri::command]
@@ -657,6 +663,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             cmd_detect_local_clis,
+            cmd_list_models,
             cmd_load_config,
             cmd_save_config,
             cmd_reset_config,

@@ -16,6 +16,7 @@ import type {
   JjLibraryAskResult,
   JjLibrarySummary,
   JjMeInfo,
+  ModelList,
   ParsedResumeMeta,
   Position,
   RadarSignal,
@@ -36,6 +37,24 @@ export async function detectLocalClis(): Promise<CliToolStatus[]> {
     { id: "ffmpeg", name: "FFmpeg 音频引擎", category: "media_tool", available: true, path: "/opt/homebrew/bin/ffmpeg", version: "ffmpeg (浏览器演示)", note: "用于原声切片与 MP3 归档" },
     { id: "pdftotext", name: "Poppler pdftotext", category: "media_tool", available: true, path: "/opt/homebrew/bin/pdftotext", version: "pdftotext (浏览器演示)", note: "用于提取 PDF 简历文本层" },
   ];
+}
+
+export async function listModels(cfg: AppConfig): Promise<ModelList> {
+  if (isTauri()) return invoke<ModelList>("cmd_list_models", { cfg });
+  const demo: Record<string, string[]> = {
+    agy: ["gemini-4-hydrogen-medium", "gemini-4-carbon-medium", "gemini-3.8-flash-medium"],
+    claude: ["sonnet", "opus", "haiku"],
+    codex: ["gpt-6.3-astra", "gpt-6.2-sol"],
+    gemini: ["auto", "pro", "flash"],
+    ollama: ["qwen3:8b"],
+    openai_compatible: ["gpt-4o-mini"],
+  };
+  const ids = demo[cfg.analyzer_backend] ?? [];
+  return {
+    models: ids.map((id) => ({ id, label: id })),
+    recommended: ids[0] ?? "",
+    note: "浏览器演示列表，桌面端会读取所选引擎的实际模型",
+  };
 }
 
 export async function loadConfig(): Promise<AppConfig> {
