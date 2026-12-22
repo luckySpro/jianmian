@@ -1994,7 +1994,7 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.8.7</span>
+        <span class="brand-ver">v0.8.8</span>
       </div>
 
       <div class="tree-head">
@@ -3015,7 +3015,7 @@ onBeforeUnmount(() => {
               <span><kbd>⌘ / Ctrl + Shift + H</kbd> 切换伴随浮窗</span>
               <span><kbd>⌘ / Ctrl + K</kbd> 搜索候选人</span>
             </div>
-            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.7</div>
+            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.8</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>
