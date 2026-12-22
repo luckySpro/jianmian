@@ -239,6 +239,7 @@ export interface AudioSlicePayload {
 }
 
 export interface AsrEventPayload {
+  candidate_id: string;
   channel: string;
   role: "interviewer" | "candidate" | string;
   similarity: number;

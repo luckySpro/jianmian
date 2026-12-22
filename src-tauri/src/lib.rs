@@ -42,6 +42,12 @@ fn cmd_reset_config() -> Result<AppConfig, String> {
     config::reset_config()
 }
 
+/// 取走启动时的数据恢复提示（损坏文件恢复/隔离）
+#[tauri::command]
+fn cmd_take_storage_notices() -> Vec<String> {
+    storage::take_notices()
+}
+
 #[tauri::command]
 fn cmd_load_positions() -> Result<Vec<Position>, String> {
     domain::load_positions()
@@ -660,6 +666,7 @@ pub fn run() {
             cmd_load_config,
             cmd_save_config,
             cmd_reset_config,
+            cmd_take_storage_notices,
             cmd_load_positions,
             cmd_save_positions,
             cmd_create_position,
