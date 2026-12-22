@@ -1,10 +1,14 @@
 mod asr;
 mod cli_detect;
 mod config;
+mod doc_text;
 mod domain;
 mod engine;
 mod export;
 mod jj_client;
+mod models;
+mod qwen;
+mod speaker_embed;
 mod storage;
 mod update;
 mod voiceprint;
@@ -28,6 +32,11 @@ fn cmd_detect_local_clis() -> Vec<CliToolStatus> {
 }
 
 #[tauri::command]
+async fn cmd_list_models(cfg: AppConfig) -> Result<models::ModelList, String> {
+    models::list_models(&cfg).await
+}
+
+#[tauri::command]
 fn cmd_load_config() -> Result<AppConfig, String> {
     config::load_config()
 }
@@ -40,6 +49,12 @@ fn cmd_save_config(cfg: AppConfig) -> Result<AppConfig, String> {
 #[tauri::command]
 fn cmd_reset_config() -> Result<AppConfig, String> {
     config::reset_config()
+}
+
+/// 取走启动时的数据恢复提示（损坏文件恢复/隔离）
+#[tauri::command]
+fn cmd_take_storage_notices() -> Vec<String> {
+    storage::take_notices()
 }
 
 #[tauri::command]
@@ -80,7 +95,7 @@ fn cmd_import_resume_pdf_to_position(
 fn cmd_import_resumes_batch(
     position_id: String,
     file_paths: Vec<String>,
-) -> Result<Vec<Candidate>, String> {
+) -> Result<domain::ImportBatchResult, String> {
     domain::import_resumes_batch(&position_id, &file_paths)
 }
 
@@ -535,7 +550,7 @@ async fn cmd_generate_final_report(
     cfg: AppConfig,
     candidate: Candidate,
     rubric: Rubric,
-) -> Result<String, String> {
+) -> Result<engine::FinalReport, String> {
     engine::generate_final_report(&cfg, &candidate, &rubric).await
 }
 
@@ -657,9 +672,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             cmd_detect_local_clis,
+            cmd_list_models,
             cmd_load_config,
             cmd_save_config,
             cmd_reset_config,
+            cmd_take_storage_notices,
             cmd_load_positions,
             cmd_save_positions,
             cmd_create_position,

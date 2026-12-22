@@ -1,3 +1,14 @@
+export interface ModelOption {
+  id: string;
+  label: string;
+}
+
+export interface ModelList {
+  models: ModelOption[];
+  recommended: string;
+  note: string;
+}
+
 export interface CliToolStatus {
   id: string;
   name: string;
@@ -19,7 +30,10 @@ export interface AppConfig {
   openai_model: string;
   dashscope_api_key: string;
   dashscope_asr_model: string;
-  vp_threshold: number;
+  speaker_threshold: number;
+  qwen_fallback_enabled: boolean;
+  qwen_text_model: string;
+  qwen_audio_model: string;
   auto_analyze_interval_sec: number;
   audio_chunk_sec: number;
   audio_analysis_enabled: boolean;
@@ -148,6 +162,7 @@ export interface Candidate {
   signals: RadarSignal[];
   utterances: Utterance[];
   resume_text: string;
+  /** 简历原件路径，可能是 PDF / Word / Markdown */
   resume_pdf: string;
   progress_summary: string;
   final_report: string;
@@ -160,6 +175,12 @@ export interface Candidate {
   score_source?: string;
   jj_dim_scores?: JjDimScore[];
   initial_scores?: FiveScores | null;
+}
+
+export interface ImportBatchResult {
+  added: Candidate[];
+  /** 未能导入的文件及原因 */
+  failed: string[];
 }
 
 export type ExportFormat = "md" | "docx" | "xlsx" | "pdf";
@@ -205,6 +226,8 @@ export interface VoiceprintSummary {
   id: string;
   label: string;
   created_at: string;
+  /** 旧版算法录入，需要重新录入才能参与识别 */
+  outdated: boolean;
 }
 
 export interface AsrStatusPayload {
@@ -224,9 +247,15 @@ export interface CleanedTurn {
   ts_hint?: string;
 }
 
+export interface FinalReport {
+  report_md: string;
+  fallback_note: string;
+}
+
 export interface AudioReconstructResult {
   signals: RadarSignal[];
   utterances: Utterance[];
+  fallback_note: string;
 }
 
 export interface AudioSlicePayload {
@@ -239,6 +268,7 @@ export interface AudioSlicePayload {
 }
 
 export interface AsrEventPayload {
+  candidate_id: string;
   channel: string;
   role: "interviewer" | "candidate" | string;
   similarity: number;

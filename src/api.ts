@@ -1,8 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  ImportBatchResult,
   AnalysisResult,
   AppConfig,
   AsrEventPayload,
@@ -12,10 +13,12 @@ import type {
   Candidate,
   CliToolStatus,
   ExportFormat,
+  FinalReport,
   JjDimScore,
   JjLibraryAskResult,
   JjLibrarySummary,
   JjMeInfo,
+  ModelList,
   ParsedResumeMeta,
   Position,
   RadarSignal,
@@ -25,6 +28,21 @@ import type {
 } from "./types";
 
 export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+/**
+ * 危险操作确认。必须 await：dialog 插件会把 window.confirm 换成异步版本，
+ * 直接写 `!window.confirm()` 永远不会拦住操作。
+ */
+export async function confirmDanger(message: string): Promise<boolean> {
+  if (!isTauri()) return window.confirm(message);
+  return confirm(message, { title: "请确认", kind: "warning", okLabel: "确定", cancelLabel: "取消" });
+}
+
+/** 取走启动时的数据恢复提示 */
+export async function takeStorageNotices(): Promise<string[]> {
+  if (!isTauri()) return [];
+  return invoke<string[]>("cmd_take_storage_notices");
+}
 
 export async function detectLocalClis(): Promise<CliToolStatus[]> {
   if (isTauri()) {
@@ -36,6 +54,24 @@ export async function detectLocalClis(): Promise<CliToolStatus[]> {
     { id: "ffmpeg", name: "FFmpeg 音频引擎", category: "media_tool", available: true, path: "/opt/homebrew/bin/ffmpeg", version: "ffmpeg (浏览器演示)", note: "用于原声切片与 MP3 归档" },
     { id: "pdftotext", name: "Poppler pdftotext", category: "media_tool", available: true, path: "/opt/homebrew/bin/pdftotext", version: "pdftotext (浏览器演示)", note: "用于提取 PDF 简历文本层" },
   ];
+}
+
+export async function listModels(cfg: AppConfig): Promise<ModelList> {
+  if (isTauri()) return invoke<ModelList>("cmd_list_models", { cfg });
+  const demo: Record<string, string[]> = {
+    agy: ["gemini-4-hydrogen-medium", "gemini-4-carbon-medium", "gemini-3.8-flash-medium"],
+    claude: ["sonnet", "opus", "haiku"],
+    codex: ["gpt-6.3-astra", "gpt-6.2-sol"],
+    gemini: ["auto", "pro", "flash"],
+    ollama: ["qwen3:8b"],
+    openai_compatible: ["gpt-4o-mini"],
+  };
+  const ids = demo[cfg.analyzer_backend] ?? [];
+  return {
+    models: ids.map((id) => ({ id, label: id })),
+    recommended: ids[0] ?? "",
+    note: "浏览器演示列表，桌面端会读取所选引擎的实际模型",
+  };
 }
 
 export async function loadConfig(): Promise<AppConfig> {
@@ -53,7 +89,10 @@ export async function loadConfig(): Promise<AppConfig> {
     openai_model: "gpt-4o-mini",
     dashscope_api_key: "",
     dashscope_asr_model: "paraformer-realtime-v2",
-    vp_threshold: 0.72,
+    speaker_threshold: 0.4,
+    qwen_fallback_enabled: true,
+    qwen_text_model: "qwen3.7-plus",
+    qwen_audio_model: "qwen3.8-omni-flash",
     auto_analyze_interval_sec: 15,
     audio_chunk_sec: 90,
     audio_analysis_enabled: true,
@@ -134,18 +173,24 @@ export async function createCandidateInPosition(
   });
 }
 
+/** 可导入的简历格式，需与 Rust 端 extract_resume_text 保持一致 */
+export const RESUME_EXTENSIONS = ["pdf", "docx", "doc", "md", "markdown"];
+
+export const isResumeFile = (path: string) =>
+  RESUME_EXTENSIONS.includes(path.split(".").pop()?.toLowerCase() ?? "");
+
 export async function pickAndImportResumesToPosition(
   positionId: string
-): Promise<Candidate[]> {
-  if (!isTauri()) throw new Error("请在桌面端窗口中选择本地 PDF 简历");
+): Promise<ImportBatchResult> {
+  if (!isTauri()) throw new Error("请在桌面端窗口中选择本地简历文件");
   const selected = await open({
     multiple: true,
-    filters: [{ name: "PDF 简历（支持多选）", extensions: ["pdf"] }],
+    filters: [{ name: "简历 PDF / Word / Markdown（支持多选）", extensions: RESUME_EXTENSIONS }],
   });
-  if (!selected) return [];
+  if (!selected) return { added: [], failed: [] };
   const filePaths = Array.isArray(selected) ? selected : [selected];
-  if (!filePaths.length) return [];
-  return invoke<Candidate[]>("cmd_import_resumes_batch", {
+  if (!filePaths.length) return { added: [], failed: [] };
+  return invoke<ImportBatchResult>("cmd_import_resumes_batch", {
     positionId,
     filePaths,
   });
@@ -154,9 +199,9 @@ export async function pickAndImportResumesToPosition(
 export async function importResumesFromPaths(
   positionId: string,
   filePaths: string[]
-): Promise<Candidate[]> {
-  if (!isTauri() || !filePaths.length) return [];
-  return invoke<Candidate[]>("cmd_import_resumes_batch", {
+): Promise<ImportBatchResult> {
+  if (!isTauri() || !filePaths.length) return { added: [], failed: [] };
+  return invoke<ImportBatchResult>("cmd_import_resumes_batch", {
     positionId,
     filePaths,
   });
@@ -223,10 +268,10 @@ export async function pickAndReplaceCandidatePdf(
   positionId: string,
   candidateId: string
 ): Promise<Candidate | null> {
-  if (!isTauri()) throw new Error("请在桌面端替换简历 PDF");
+  if (!isTauri()) throw new Error("请在桌面端替换简历");
   const selected = await open({
     multiple: false,
-    filters: [{ name: "PDF 简历", extensions: ["pdf"] }],
+    filters: [{ name: "简历 PDF / Word / Markdown", extensions: RESUME_EXTENSIONS }],
   });
   if (typeof selected === "string" && selected) {
     return invoke<Candidate>("cmd_replace_candidate_pdf", {
@@ -334,10 +379,10 @@ export async function createCandidate(
 }
 
 export async function pickAndImportResumePdf(): Promise<Candidate | null> {
-  if (!isTauri()) throw new Error("请在桌面端窗口中选择本地 PDF 简历");
+  if (!isTauri()) throw new Error("请在桌面端窗口中选择本地简历文件");
   const selected = await open({
     multiple: false,
-    filters: [{ name: "PDF 简历", extensions: ["pdf"] }],
+    filters: [{ name: "简历 PDF / Word / Markdown", extensions: RESUME_EXTENSIONS }],
   });
   if (typeof selected === "string" && selected) {
     return invoke<Candidate>("cmd_import_resume_pdf", { filePath: selected });
@@ -372,7 +417,7 @@ export async function pickJdFile(): Promise<{ path: string; text: string } | nul
   if (!isTauri()) throw new Error("请在桌面端选择本地岗位文件");
   const selected = await open({
     multiple: false,
-    filters: [{ name: "岗位需求文件", extensions: ["txt", "md", "pdf", "json"] }],
+    filters: [{ name: "岗位需求文件", extensions: ["txt", "md", "markdown", "docx", "doc", "pdf", "json"] }],
   });
   if (typeof selected === "string" && selected) {
     const text = await invoke<string>("cmd_read_jd_file", { filePath: selected });
@@ -511,9 +556,9 @@ export async function generateFinalReport(
   cfg: AppConfig,
   candidate: Candidate,
   rubric: Rubric
-): Promise<string> {
+): Promise<FinalReport> {
   if (!isTauri()) throw new Error("请在桌面端窗口中生成终评报告");
-  return invoke<string>("cmd_generate_final_report", { cfg, candidate, rubric });
+  return invoke<FinalReport>("cmd_generate_final_report", { cfg, candidate, rubric });
 }
 
 export async function analyzeAudioFile(

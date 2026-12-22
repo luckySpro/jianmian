@@ -1,8 +1,9 @@
-use crate::storage::{app_data_dir, atomic_write_json, read_json_or_default};
+use crate::storage::{app_data_dir, atomic_write_json, push_notice, quarantine, read_json};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     /// 主分析引擎："agy" | "claude" | "codex" | "gemini" | "ollama" | "openai_compatible"
     pub analyzer_backend: String,
@@ -18,8 +19,16 @@ pub struct AppConfig {
     /// 阿里云百炼实时流式 ASR
     pub dashscope_api_key: String,
     pub dashscope_asr_model: String,
+    /// 主引擎不可用时用千问兜底（复用上面的百炼 Key）
+    #[serde(default = "default_true")]
+    pub qwen_fallback_enabled: bool,
+    #[serde(default = "default_qwen_text_model")]
+    pub qwen_text_model: String,
+    #[serde(default = "default_qwen_audio_model")]
+    pub qwen_audio_model: String,
     /// 声纹与双通道调度参数
-    pub vp_threshold: f32,
+    /// 面试官声纹判定线。换用 CAM++ 模型后分数尺度变了，旧字段 vp_threshold 不再读取
+    pub speaker_threshold: f32,
     pub auto_analyze_interval_sec: u32,
     pub audio_chunk_sec: u32,
     pub audio_analysis_enabled: bool,
@@ -66,6 +75,14 @@ fn default_jj_subject() -> String {
     "user:interviewer".to_string()
 }
 
+fn default_qwen_text_model() -> String {
+    "qwen3.7-plus".to_string()
+}
+
+fn default_qwen_audio_model() -> String {
+    "qwen3.8-omni-flash".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -91,7 +108,10 @@ impl Default for AppConfig {
             openai_model: "gpt-4o-mini".to_string(),
             dashscope_api_key: String::new(),
             dashscope_asr_model: "paraformer-realtime-v2".to_string(),
-            vp_threshold: 0.72,
+            speaker_threshold: 0.40,
+            qwen_fallback_enabled: true,
+            qwen_text_model: default_qwen_text_model(),
+            qwen_audio_model: default_qwen_audio_model(),
             auto_analyze_interval_sec: 15,
             audio_chunk_sec: 90,
             audio_analysis_enabled: true,
@@ -120,15 +140,25 @@ fn config_path() -> Result<PathBuf, String> {
 
 pub fn load_config() -> Result<AppConfig, String> {
     let path = config_path()?;
-    Ok(read_json_or_default(&path))
+    match read_json(&path) {
+        Ok(cfg) => Ok(cfg.unwrap_or_default()),
+        Err(_) => {
+            let kept = quarantine(&path)?;
+            push_notice(format!(
+                "设置文件损坏且没有可用备份，已恢复默认设置，API Key 需要重新填写；原文件保留在 {}",
+                kept.display()
+            ));
+            Ok(AppConfig::default())
+        }
+    }
 }
 
 pub fn save_config(mut cfg: AppConfig) -> Result<AppConfig, String> {
     if cfg.text_model.trim().is_empty() {
         return Err("Track A 文字分析模型不能为空".to_string());
     }
-    if !(0.20..=0.95).contains(&cfg.vp_threshold) {
-        return Err("声纹阈值需在 0.20 ~ 0.95 之间".to_string());
+    if !(0.20..=0.70).contains(&cfg.speaker_threshold) {
+        return Err("声纹阈值需在 0.20 ~ 0.70 之间".to_string());
     }
     cfg.auto_analyze_interval_sec = cfg.auto_analyze_interval_sec.clamp(8, 120);
     cfg.audio_chunk_sec = cfg.audio_chunk_sec.clamp(30, 300);

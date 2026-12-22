@@ -1,5 +1,5 @@
 use crate::cli_detect::find_binary;
-use crate::storage::{app_data_dir, atomic_write_json, read_json_or_default};
+use crate::storage::{app_data_dir, atomic_write_json, daily_snapshot, read_json};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -8,11 +8,17 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rubric {
+    #[serde(default)]
     pub role_title: String,
+    #[serde(default)]
     pub core_goal: String,
+    #[serde(default)]
     pub key_traits: String,
+    #[serde(default)]
     pub pragmatic_bar: String,
+    #[serde(default)]
     pub custom_questions: Vec<String>,
+    #[serde(default)]
     pub extra_notes: String,
 }
 
@@ -179,7 +185,7 @@ fn candidates_path() -> Result<PathBuf, String> {
 }
 
 pub fn load_rubric() -> Result<Rubric, String> {
-    Ok(read_json_or_default(&rubric_path()?))
+    Ok(read_json(&rubric_path()?)?.unwrap_or_default())
 }
 
 pub fn save_rubric(rubric: Rubric) -> Result<Rubric, String> {
@@ -338,23 +344,23 @@ pub fn demo_candidates() -> Vec<Candidate> {
 
 pub fn load_candidates() -> Result<Vec<Candidate>, String> {
     let path = candidates_path()?;
-    if !path.is_file() {
-        let initial = demo_candidates();
-        atomic_write_json(&path, &initial)?;
-        return Ok(initial);
+    if let Some(list) = read_json(&path)? {
+        return Ok(list);
     }
-    Ok(read_json_or_default(&path))
+    let initial = demo_candidates();
+    atomic_write_json(&path, &initial)?;
+    Ok(initial)
 }
 
 pub fn save_candidates(list: &[Candidate]) -> Result<(), String> {
     atomic_write_json(&candidates_path()?, &list)
 }
 
-/// 从本地 PDF 文件导入候选人（优先调用 pdftotext 提取文本层）
+/// 从本地简历文件（PDF / Word / Markdown）导入候选人
 pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
     let path = Path::new(file_path);
     if !path.is_file() {
-        return Err("所选 PDF 文件不存在".to_string());
+        return Err("所选简历文件不存在".to_string());
     }
     let stem = path
         .file_stem()
@@ -362,16 +368,7 @@ pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
         .unwrap_or("新候选人")
         .to_string();
 
-    let extracted = if let Some(bin) = find_binary("pdftotext") {
-        Command::new(bin)
-            .args(["-layout", file_path, "-"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let extracted = crate::doc_text::extract_resume_text(file_path)?;
 
     let cand = Candidate {
         id: format!("c-{}", &Uuid::new_v4().to_string()[..8]),
@@ -485,7 +482,7 @@ pub fn create_candidate(
         },
         tier: "待评估".to_string(),
         role_tag: "待面试评估".to_string(),
-        summary: "手动新建候选人，尚未上传简历 PDF。".to_string(),
+        summary: "手动新建候选人，尚未上传简历。".to_string(),
         verdict: "待面试".to_string(),
         focus_points: vec!["核查核心项目真实职责".to_string(), "考察 AI 工具使用深度".to_string()],
         scores: FiveScores::default(),
@@ -519,30 +516,13 @@ pub fn create_candidate(
     Ok(cand)
 }
 
-/// 读取本地 JD 文本或 PDF 文件内容
+/// 读取本地岗位文件（TXT / MD / JSON / PDF / Word）的文本内容
 pub fn read_jd_file(file_path: &str) -> Result<String, String> {
     let path = Path::new(file_path);
     if !path.is_file() {
         return Err("所选岗位文件不存在".to_string());
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    if ext == "pdf" {
-        if let Some(bin) = find_binary("pdftotext") {
-            let out = Command::new(bin)
-                .args(["-layout", file_path, "-"])
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
-            return Ok(out);
-        }
-        return Ok(String::new());
-    }
-    std::fs::read_to_string(path).map_err(|e| format!("读取岗位文件失败: {e}"))
+    crate::doc_text::extract_text(path)
 }
 
 /// 导出全部候选人横向对比汇总 Markdown
@@ -613,15 +593,16 @@ fn positions_path() -> Result<PathBuf, String> {
 /// 加载岗位树；首次升级时自动迁移旧版 rubric.json + candidates.json，不丢数据
 pub fn load_positions() -> Result<Vec<Position>, String> {
     let path = positions_path()?;
-    if path.is_file() {
-        let list: Vec<Position> = read_json_or_default(&path);
+    if let Some(list) = read_json::<Vec<Position>>(&path)? {
         if !list.is_empty() {
+            daily_snapshot(&path, 7);
             return Ok(list);
         }
     }
 
-    let rubric = load_rubric().unwrap_or_default();
-    let candidates = load_candidates().unwrap_or_else(|_| demo_candidates());
+    // 旧版文件损坏时直接报错，不能用演示数据代替
+    let rubric = load_rubric()?;
+    let candidates = load_candidates()?;
     let initial = vec![Position {
         id: "pos-default".to_string(),
         title: rubric.role_title.clone(),
@@ -695,7 +676,7 @@ pub fn create_candidate_in_position(
         },
         tier: "待评估".to_string(),
         role_tag: "待面试评估".to_string(),
-        summary: "手动新建候选人，尚未上传简历 PDF。".to_string(),
+        summary: "手动新建候选人，尚未上传简历。".to_string(),
         verdict: "待面试".to_string(),
         focus_points: vec![
             "核查核心项目真实职责".to_string(),
@@ -743,7 +724,7 @@ pub fn import_resume_pdf_to_position(
 ) -> Result<Candidate, String> {
     let path = Path::new(file_path);
     if !path.is_file() {
-        return Err("所选 PDF 文件不存在".to_string());
+        return Err("所选简历文件不存在".to_string());
     }
     let stem = path
         .file_stem()
@@ -751,16 +732,7 @@ pub fn import_resume_pdf_to_position(
         .unwrap_or("新候选人")
         .to_string();
 
-    let extracted = if let Some(bin) = find_binary("pdftotext") {
-        Command::new(bin)
-            .args(["-layout", file_path, "-"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let extracted = crate::doc_text::extract_resume_text(file_path)?;
 
     let cand = Candidate {
         id: format!("c-{}", &Uuid::new_v4().to_string()[..8]),
@@ -821,7 +793,7 @@ pub fn import_resume_pdf_to_position(
     Ok(cand)
 }
 
-/// 为已有候选人补传或替换 PDF 简历并重新提取文本层
+/// 为已有候选人补传或替换简历文件并重新提取正文
 pub fn replace_candidate_pdf(
     position_id: &str,
     candidate_id: &str,
@@ -829,18 +801,9 @@ pub fn replace_candidate_pdf(
 ) -> Result<Candidate, String> {
     let path = Path::new(file_path);
     if !path.is_file() {
-        return Err("所选 PDF 文件不存在".to_string());
+        return Err("所选简历文件不存在".to_string());
     }
-    let extracted = if let Some(bin) = find_binary("pdftotext") {
-        Command::new(bin)
-            .args(["-layout", file_path, "-"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let extracted = crate::doc_text::extract_resume_text(file_path)?;
 
     let mut list = load_positions()?;
     let pos = list
@@ -861,21 +824,40 @@ pub fn replace_candidate_pdf(
     Ok(updated)
 }
 
-/// 批量导入多份 PDF 简历到指定岗位
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportBatchResult {
+    pub added: Vec<Candidate>,
+    /// 未能导入的文件及原因，形如「文件名：原因」
+    pub failed: Vec<String>,
+}
+
+/// 批量导入多份简历到指定岗位；单个文件失败不影响其他文件
 pub fn import_resumes_batch(
     position_id: &str,
     file_paths: &[String],
-) -> Result<Vec<Candidate>, String> {
+) -> Result<ImportBatchResult, String> {
     let mut added = Vec::new();
+    let mut failed = Vec::new();
     for fp in file_paths {
-        if let Ok(c) = import_resume_pdf_to_position(position_id, fp) {
-            added.push(c);
+        match import_resume_pdf_to_position(position_id, fp) {
+            Ok(c) => added.push(c),
+            Err(e) => {
+                let name = Path::new(fp)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| fp.clone());
+                failed.push(format!("{name}：{e}"));
+            }
         }
     }
     if added.is_empty() {
-        return Err("未能导入任何有效 PDF 文件".to_string());
+        return Err(if failed.is_empty() {
+            "未选择任何简历文件".to_string()
+        } else {
+            failed.join("；")
+        });
     }
-    Ok(added)
+    Ok(ImportBatchResult { added, failed })
 }
 
 /// 为指定候选人上传外部面试录音（支持 mp3/m4a/wav/aac/ogg/flac/mp4 等），自动用 ffmpeg 转码 24kbps MP3 归档
@@ -946,4 +928,17 @@ pub fn import_audio_for_candidate(
     cand.last_audio_path = dest_str.clone();
     save_positions(&list)?;
     Ok(dest_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rubric_tolerates_missing_fields() {
+        let r: Rubric =
+            serde_json::from_str(r#"{"role_title":"销售","custom_questions":["问题1"]}"#).unwrap();
+        assert_eq!(r.role_title, "销售");
+        assert_eq!(r.key_traits, "");
+    }
 }
