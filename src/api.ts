@@ -12,6 +12,7 @@ import type {
   Candidate,
   CliToolStatus,
   ExportFormat,
+  FinalReport,
   JjDimScore,
   JjLibraryAskResult,
   JjLibrarySummary,
@@ -72,6 +73,9 @@ export async function loadConfig(): Promise<AppConfig> {
     openai_model: "gpt-4o-mini",
     dashscope_api_key: "",
     dashscope_asr_model: "paraformer-realtime-v2",
+    qwen_fallback_enabled: true,
+    qwen_text_model: "qwen3.7-plus",
+    qwen_audio_model: "qwen3.8-omni-flash",
     vp_threshold: 0.72,
     auto_analyze_interval_sec: 15,
     audio_chunk_sec: 90,
@@ -530,9 +534,9 @@ export async function generateFinalReport(
   cfg: AppConfig,
   candidate: Candidate,
   rubric: Rubric
-): Promise<string> {
+): Promise<FinalReport> {
   if (!isTauri()) throw new Error("请在桌面端窗口中生成终评报告");
-  return invoke<string>("cmd_generate_final_report", { cfg, candidate, rubric });
+  return invoke<FinalReport>("cmd_generate_final_report", { cfg, candidate, rubric });
 }
 
 export async function analyzeAudioFile(

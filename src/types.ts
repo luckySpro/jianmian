@@ -30,6 +30,9 @@ export interface AppConfig {
   openai_model: string;
   dashscope_api_key: string;
   dashscope_asr_model: string;
+  qwen_fallback_enabled: boolean;
+  qwen_text_model: string;
+  qwen_audio_model: string;
   vp_threshold: number;
   auto_analyze_interval_sec: number;
   audio_chunk_sec: number;
@@ -235,9 +238,15 @@ export interface CleanedTurn {
   ts_hint?: string;
 }
 
+export interface FinalReport {
+  report_md: string;
+  fallback_note: string;
+}
+
 export interface AudioReconstructResult {
   signals: RadarSignal[];
   utterances: Utterance[];
+  fallback_note: string;
 }
 
 export interface AudioSlicePayload {

@@ -18,6 +18,13 @@ pub struct AppConfig {
     /// 阿里云百炼实时流式 ASR
     pub dashscope_api_key: String,
     pub dashscope_asr_model: String,
+    /// 主引擎不可用时用千问兜底（复用上面的百炼 Key）
+    #[serde(default = "default_true")]
+    pub qwen_fallback_enabled: bool,
+    #[serde(default = "default_qwen_text_model")]
+    pub qwen_text_model: String,
+    #[serde(default = "default_qwen_audio_model")]
+    pub qwen_audio_model: String,
     /// 声纹与双通道调度参数
     pub vp_threshold: f32,
     pub auto_analyze_interval_sec: u32,
@@ -66,6 +73,14 @@ fn default_jj_subject() -> String {
     "user:interviewer".to_string()
 }
 
+fn default_qwen_text_model() -> String {
+    "qwen3.7-plus".to_string()
+}
+
+fn default_qwen_audio_model() -> String {
+    "qwen3.8-omni-flash".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -91,6 +106,9 @@ impl Default for AppConfig {
             openai_model: "gpt-4o-mini".to_string(),
             dashscope_api_key: String::new(),
             dashscope_asr_model: "paraformer-realtime-v2".to_string(),
+            qwen_fallback_enabled: true,
+            qwen_text_model: default_qwen_text_model(),
+            qwen_audio_model: default_qwen_audio_model(),
             vp_threshold: 0.72,
             auto_analyze_interval_sec: 15,
             audio_chunk_sec: 90,

@@ -1,6 +1,7 @@
 use crate::cli_detect::find_binary;
 use crate::config::AppConfig;
 use crate::domain::{Candidate, DimensionScore, FiveScores, RadarSignal, Rubric, SuggestedQuestion};
+use crate::qwen;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -150,7 +151,15 @@ async fn run_openai_compatible(
         .ok_or_else(|| "API 响应缺少 choices[0].message.content".to_string())
 }
 
-/// 统一调用当前配置的 AI 引擎（主 CLI 失败且配置了 OpenAI Key 时自动无缝兜底）
+/// 模型回复，以及实际完成调用的引擎与模型（兜底时与主引擎不同）
+pub struct LlmReply {
+    pub text: String,
+    pub engine: String,
+    pub model: String,
+    /// 使用了兜底时的说明，否则为空
+    pub fallback_note: String,
+}
+
 pub async fn invoke_llm(
     cfg: &AppConfig,
     model_override: Option<&str>,
@@ -159,6 +168,21 @@ pub async fn invoke_llm(
     add_dir: Option<&Path>,
     timeout_sec: u64,
 ) -> Result<String, String> {
+    invoke_llm_traced(cfg, model_override, system_prompt, user_prompt, add_dir, timeout_sec)
+        .await
+        .map(|r| r.text)
+}
+
+/// 统一调用当前配置的 AI 引擎；主引擎失败时依次用千问、OpenAI 兼容接口兜底。
+/// 需要读取本机文件（add_dir）的任务不走这里的兜底
+pub async fn invoke_llm_traced(
+    cfg: &AppConfig,
+    model_override: Option<&str>,
+    system_prompt: &str,
+    user_prompt: &str,
+    add_dir: Option<&Path>,
+    timeout_sec: u64,
+) -> Result<LlmReply, String> {
     let primary = invoke_llm_once(
         cfg,
         model_override,
@@ -168,20 +192,52 @@ pub async fn invoke_llm(
         timeout_sec,
     )
     .await;
-    if primary.is_ok() {
-        return primary;
+    let mut errors = match primary {
+        Ok(text) => {
+            let model = if cfg.analyzer_backend == "openai_compatible" {
+                &cfg.openai_model
+            } else {
+                model_override.unwrap_or(&cfg.text_model)
+            };
+            return Ok(LlmReply {
+                text,
+                engine: cfg.analyzer_backend.clone(),
+                model: model.to_string(),
+                fallback_note: String::new(),
+            });
+        }
+        Err(e) => e,
+    };
+    if add_dir.is_none() && qwen::is_ready(cfg) {
+        match qwen::chat(cfg, system_prompt, user_prompt, timeout_sec).await {
+            Ok(text) => {
+                return Ok(LlmReply {
+                    text,
+                    engine: "千问兜底".to_string(),
+                    model: cfg.qwen_text_model.clone(),
+                    fallback_note: format!("主引擎不可用，已由千问完成（{errors}）"),
+                })
+            }
+            Err(e) => errors = format!("{errors}；千问兜底也失败：{e}"),
+        }
     }
     if cfg.analyzer_backend != "openai_compatible"
         && !cfg.openai_api_key.trim().is_empty()
         && add_dir.is_none()
     {
-        if let Ok(fallback) =
-            run_openai_compatible(cfg, system_prompt, user_prompt, timeout_sec).await
-        {
-            return Ok(fallback);
+        match run_openai_compatible(cfg, system_prompt, user_prompt, timeout_sec).await {
+            Ok(text) => {
+                return Ok(LlmReply {
+                    text,
+                    engine: "OpenAI 兼容兜底".to_string(),
+                    model: cfg.openai_model.clone(),
+                    fallback_note: format!("主引擎不可用，已由 OpenAI 兼容接口完成（{errors}）"),
+                })
+            }
+            Err(e) => errors = format!("{errors}；OpenAI 兼容兜底也失败：{e}"),
         }
     }
-    primary
+    Err(errors)
 }
 
 async fn invoke_llm_once(
@@ -528,8 +584,8 @@ pub async fn analyze_live(
         }}"
     );
 
-    let raw = invoke_llm(cfg, Some(&cfg.text_model), &sys, &user, None, 90).await?;
-    let val = extract_json_value(&raw)?;
+    let reply = invoke_llm_traced(cfg, Some(&cfg.text_model), &sys, &user, None, 90).await?;
+    let val = extract_json_value(&reply.text)?;
 
     let scores_val = &val["scores"];
     let scores = FiveScores {
@@ -595,12 +651,8 @@ pub async fn analyze_live(
         scores,
         next_questions,
         signals,
-        engine: cfg.analyzer_backend.clone(),
-        model: if cfg.analyzer_backend == "openai_compatible" {
-            cfg.openai_model.clone()
-        } else {
-            cfg.text_model.clone()
-        },
+        engine: reply.engine,
+        model: reply.model,
         latency_ms: start.elapsed().as_millis(),
     })
 }
@@ -685,12 +737,18 @@ pub async fn parse_resume_ai(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinalReport {
+    pub report_md: String,
+    pub fallback_note: String,
+}
+
 /// 生成 6 节结构化 Markdown 终评报告
 pub async fn generate_final_report(
     cfg: &AppConfig,
     cand: &Candidate,
     rubric: &Rubric,
-) -> Result<String, String> {
+) -> Result<FinalReport, String> {
     let transcript = if cand.utterances.is_empty() {
         "（无录音文字记录）".to_string()
     } else {
@@ -730,13 +788,18 @@ pub async fn generate_final_report(
         audio_review_block,
         serde_json::to_string(&cand.scores).unwrap_or_default()
     );
-    invoke_llm(cfg, Some(&cfg.text_model), &sys, &user, None, 120).await
+    let reply = invoke_llm_traced(cfg, Some(&cfg.text_model), &sys, &user, None, 120).await?;
+    Ok(FinalReport {
+        report_md: reply.text,
+        fallback_note: reply.fallback_note,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioReconstructResult {
     pub signals: Vec<RadarSignal>,
     pub utterances: Vec<crate::domain::Utterance>,
+    pub fallback_note: String,
 }
 
 /// Track B：把完整归档录音按 chunk_sec 切片，按多面试官对 1 位候选人场景重听、重构清晰对话并输出校准雷达
@@ -745,9 +808,7 @@ pub async fn analyze_audio_file(
     audio_path: &str,
     cand: &Candidate,
 ) -> Result<AudioReconstructResult, String> {
-    if cfg.analyzer_backend != "agy" {
-        return Err("原声对照 ASR 复核当前仅支持 Antigravity CLI (agy) 引擎".to_string());
-    }
+    ensure_audio_engine(cfg)?;
     let p = Path::new(audio_path);
     if !p.is_file() {
         return Err(format!("找不到录音文件：{audio_path}"));
@@ -817,6 +878,7 @@ pub async fn analyze_audio_file(
 
     let mut all_signals: Vec<RadarSignal> = Vec::new();
     let mut all_utterances: Vec<crate::domain::Utterance> = Vec::new();
+    let mut fallback_note = String::new();
     let total = chunk_files.len();
     let chunk_sec = cfg.audio_chunk_sec.max(30) as usize;
     for (idx, cf) in chunk_files.iter().enumerate() {
@@ -831,14 +893,19 @@ pub async fn analyze_audio_file(
             end_s / 60,
             end_s % 60
         );
-        let rev = review_audio_slice_with_asr(
+        // agy 失败过一次后，剩余切片直接用千问，不再逐段等待 agy 超时
+        let (rev, note) = review_audio_slice(
             cfg,
             &cf.display().to_string(),
             &cand.name,
             &range,
             &full_asr,
+            !fallback_note.is_empty(),
         )
         .await?;
+        if fallback_note.is_empty() {
+            fallback_note = note;
+        }
         all_signals.extend(rev.signals);
         for (ti, turn) in rev.cleaned_turns.into_iter().enumerate() {
             let ts = if !turn.ts_hint.trim().is_empty() {
@@ -864,6 +931,7 @@ pub async fn analyze_audio_file(
     Ok(AudioReconstructResult {
         signals: all_signals,
         utterances: all_utterances,
+        fallback_note,
     })
 }
 
@@ -890,6 +958,14 @@ pub struct AudioSliceReview {
     pub cleaned_turns: Vec<CleanedTurn>,
 }
 
+/// 能听录音的只有 agy 与千问
+fn ensure_audio_engine(cfg: &AppConfig) -> Result<(), String> {
+    if cfg.analyzer_backend == "agy" || qwen::is_ready(cfg) {
+        return Ok(());
+    }
+    Err("原声复核需要 agy 引擎，或在设置中开启千问兜底并填写百炼 API Key".to_string())
+}
+
 /// 将单个原声切片 MP3 与对应时间窗的 ASR 逐字稿一起送给大模型逐句对照复核，返回校准信号 + 词级纠错 + 清晰对话补录
 pub async fn review_audio_slice_with_asr(
     cfg: &AppConfig,
@@ -898,9 +974,21 @@ pub async fn review_audio_slice_with_asr(
     time_range: &str,
     asr_window_text: &str,
 ) -> Result<AudioSliceReview, String> {
-    if cfg.analyzer_backend != "agy" {
-        return Err("原声对照 ASR 复核当前仅支持 Antigravity CLI (agy) 引擎".to_string());
-    }
+    review_audio_slice(cfg, audio_path, candidate_name, time_range, asr_window_text, false)
+        .await
+        .map(|(review, _)| review)
+}
+
+/// 返回复核结果与兜底说明（由 agy 完成时说明为空）
+async fn review_audio_slice(
+    cfg: &AppConfig,
+    audio_path: &str,
+    candidate_name: &str,
+    time_range: &str,
+    asr_window_text: &str,
+    skip_agy: bool,
+) -> Result<(AudioSliceReview, String), String> {
+    ensure_audio_engine(cfg)?;
     let p = Path::new(audio_path);
     if !p.is_file() {
         return Err(format!("找不到录音切片：{audio_path}"));
@@ -923,8 +1011,8 @@ pub async fn review_audio_slice_with_asr(
         format!("已登记面试官包括：{interviewer_names}（现场通常是多位面试官面 1 位候选人）")
     };
 
-    let prompt = format!(
-        "请先调用 `read_file` 亲耳精听候选人 {} 的面试原声录音切片（{}）：{}\n\n\
+    let build_prompt = |source: &str| format!(
+        "{}候选人 {} 的面试原声录音切片（{}）\n\n\
         【关键场景与智能角色判断要求】\n\
         - {}，候选人只有唯一 1 人（{}）。\n\
         - 请同时结合声音音色与语义上下文智能区分角色：凡是发问、追问项目细节、介绍公司/岗位/薪资/驻场要求、控场推进的均为 interviewer（可在 speaker 中区分 面试官1/面试官2 或对应姓名）；凡是自我介绍、回答个人项目与技术细节、表达个人意愿的均为唯一的 candidate。\n\
@@ -945,23 +1033,36 @@ pub async fn review_audio_slice_with_asr(
           \"verified_facts\": [\"事实1\"],\n\
           \"risk_flags\": [\"风险1\"]\n\
         }}",
+        source,
         candidate_name,
         time_range,
-        p.display(),
         panel_hint,
         candidate_name,
         asr_excerpt
     );
-    let raw = invoke_llm(
-        cfg,
-        Some(&cfg.audio_model),
-        "你是专业面试原声复核员，负责把实时 ASR 逐字稿与真实录音对照校准，只输出合法 JSON。",
-        &prompt,
-        p.parent(),
-        150,
-    )
-    .await?;
-    let val = extract_json_value(&raw)?;
+    let role = "你是专业面试原声复核员，负责把实时 ASR 逐字稿与真实录音对照校准，只输出合法 JSON。";
+    let agy_result = if cfg.analyzer_backend != "agy" {
+        Err("当前主引擎不支持听录音".to_string())
+    } else if skip_agy {
+        Err("agy 不可用".to_string())
+    } else {
+        let source = format!("请先调用 `read_file` 读取录音文件 {}，亲耳精听", p.display());
+        invoke_llm(cfg, Some(&cfg.audio_model), role, &build_prompt(&source), p.parent(), 150)
+            .await
+            .and_then(|raw| extract_json_value(&raw))
+    };
+    let (val, fallback_note) = match agy_result {
+        Ok(val) => (val, String::new()),
+        Err(e) if qwen::is_ready(cfg) => {
+            let prompt = format!("{role}\n\n{}", build_prompt("请亲耳精听附带的"));
+            let val = qwen::listen(cfg, &prompt, p, 150)
+                .await
+                .and_then(|raw| extract_json_value(&raw))
+                .map_err(|q| format!("{e}；千问兜底也失败：{q}"))?;
+            (val, format!("已由千问完成（{e}）"))
+        }
+        Err(e) => return Err(e),
+    };
     let mut out: Vec<RadarSignal> = Vec::new();
     let mut corrections: Vec<AsrCorrectionItem> = Vec::new();
     let mut cleaned_turns: Vec<CleanedTurn> = Vec::new();
@@ -1046,11 +1147,12 @@ pub async fn review_audio_slice_with_asr(
             });
         }
     }
-    Ok(AudioSliceReview {
+    let review = AudioSliceReview {
         signals: out,
         corrections,
         cleaned_turns,
-    })
+    };
+    Ok((review, fallback_note))
 }
 
 /// 从粘贴的 JD 文本或导入的 PDF 岗位文件自动拆解结构化 Rubric
@@ -1141,7 +1243,7 @@ pub async fn check_agy_auth(cfg: &AppConfig) -> Result<String, String> {
 /// 设置页一键连通性探针
 pub async fn test_engine(cfg: &AppConfig) -> Result<String, String> {
     let start = Instant::now();
-    let raw = invoke_llm(
+    let reply = invoke_llm_traced(
         cfg,
         Some(&cfg.text_model),
         "Reply strictly with: {\"ok\": true}",
@@ -1151,18 +1253,16 @@ pub async fn test_engine(cfg: &AppConfig) -> Result<String, String> {
     )
     .await?;
     let ms = start.elapsed().as_millis();
-    let preview: String = raw.trim().chars().take(80).collect();
-    Ok(format!(
+    let preview: String = reply.text.trim().chars().take(80).collect();
+    let result = format!(
         "连接成功（{} · {} · {}ms）回复：{}",
-        cfg.analyzer_backend,
-        if cfg.analyzer_backend == "openai_compatible" {
-            &cfg.openai_model
-        } else {
-            &cfg.text_model
-        },
-        ms,
-        preview
-    ))
+        reply.engine, reply.model, ms, preview
+    );
+    Ok(if reply.fallback_note.is_empty() {
+        result
+    } else {
+        format!("{}。{result}", reply.fallback_note)
+    })
 }
 
 #[cfg(test)]

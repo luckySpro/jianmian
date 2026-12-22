@@ -6,6 +6,7 @@ mod engine;
 mod export;
 mod jj_client;
 mod models;
+mod qwen;
 mod storage;
 mod update;
 mod voiceprint;
@@ -541,7 +542,7 @@ async fn cmd_generate_final_report(
     cfg: AppConfig,
     candidate: Candidate,
     rubric: Rubric,
-) -> Result<String, String> {
+) -> Result<engine::FinalReport, String> {
     engine::generate_final_report(&cfg, &candidate, &rubric).await
 }
 

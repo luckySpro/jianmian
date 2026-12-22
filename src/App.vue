@@ -1064,11 +1064,11 @@ async function runGenerateReport() {
         showToast(`jj-core 重算回退本地终评：${String(jjErr)}`);
       }
     }
-    const md = await generateFinalReport(config.value, currentCand.value, rubric.value);
-    currentCand.value.final_report = md;
+    const report = await generateFinalReport(config.value, currentCand.value, rubric.value);
+    currentCand.value.final_report = report.report_md;
     await persistAllPositions();
     reportModalOpen.value = true;
-    showToast("6 节结构化终评报告已生成");
+    showToast(["6 节结构化终评报告已生成", report.fallback_note].filter(Boolean).join(" · "));
   } catch (e) {
     showToast(`生成终评失败：${String(e)}`);
   } finally {
@@ -1099,6 +1099,7 @@ async function runAudioCalibration() {
       currentCand.value
     );
     const msgs: string[] = [];
+    if (res.fallback_note) msgs.push(res.fallback_note);
     if (res.utterances?.length) {
       // 备份重构前记录（支持一键撤销），并用原声重听重构的清晰多面试官对话替换
       reconstructBackup.value = {
@@ -1157,6 +1158,17 @@ async function runTestEngine() {
     testingEngine.value = false;
   }
 }
+
+// 百炼当前推荐的千问模型；原声复核需要能听录音的 Omni 系列
+const QWEN_TEXT_MODELS: ModelOption[] = [
+  { id: "qwen3.7-plus", label: "qwen3.7-plus（均衡）" },
+  { id: "qwen4-max", label: "qwen4-max（效果最好）" },
+  { id: "qwen3.8-flash", label: "qwen3.8-flash（成本最低）" },
+];
+const QWEN_AUDIO_MODELS: ModelOption[] = [
+  { id: "qwen3.8-omni-flash", label: "qwen3.8-omni-flash（官方推荐）" },
+  { id: "qwen3.5-omni-plus", label: "qwen3.5-omni-plus" },
+];
 
 const emptyModelList = (note = ""): ModelList => ({ models: [], recommended: "", note });
 const engineModels = ref<ModelList>(emptyModelList());
@@ -2625,6 +2637,33 @@ onBeforeUnmount(() => {
               <label class="field">
                 <span>OpenAI 兼容 API Key</span>
                 <input v-model="config.openai_api_key" type="password" placeholder="sk-..." @change="loadOpenaiModels" />
+              </label>
+            </div>
+            <label class="strategy-item">
+              <input v-model="config.qwen_fallback_enabled" type="checkbox" />
+              <div>
+                <b>主引擎不可用时用千问兜底</b>
+                <p class="muted-xs">
+                  覆盖实时分析、终评报告、文字版简历与 JD 解析、原声复核；优先于 OpenAI 兼容兜底，与语音转写共用百炼 API Key。
+                </p>
+                <p v-if="config.qwen_fallback_enabled && !config.dashscope_api_key.trim()" class="muted-xs">
+                  尚未填写百炼 API Key，兜底不会生效。
+                  <button class="btn-tiny" @click.prevent="settingsSubTab = 'asr'">去填写</button>
+                </p>
+              </div>
+            </label>
+            <div v-if="config.qwen_fallback_enabled" class="grid-2">
+              <label class="field">
+                <span>千问文字分析模型</span>
+                <select v-model="config.qwen_text_model">
+                  <option v-for="m in QWEN_TEXT_MODELS" :key="m.id" :value="m.id">{{ m.label }}</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>千问原声复核模型</span>
+                <select v-model="config.qwen_audio_model">
+                  <option v-for="m in QWEN_AUDIO_MODELS" :key="m.id" :value="m.id">{{ m.label }}</option>
+                </select>
               </label>
             </div>
           </div>
