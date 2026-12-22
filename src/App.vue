@@ -1537,13 +1537,35 @@ onMounted(async () => {
       if (p.source === "dual_track") note = "双轨";
       else if (p.source === "voiceprint") note = `声纹 ${p.similarity.toFixed(2)}`;
       else if (p.source === "cluster") note = `聚类 ${p.similarity.toFixed(2)}`;
-      currentCand.value.utterances.push({
-        id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        role: p.role === "interviewer" ? "interviewer" : "candidate",
-        text: p.text.trim(),
-        ts: p.ts,
-        audio_note: note,
-      });
+      const nextRole = p.role === "interviewer" ? "interviewer" : "candidate";
+      const cleanText = p.text.trim();
+      const list = currentCand.value.utterances;
+      const prev = list[list.length - 1];
+      // 自动合并同一说话人 8 秒内的连续碎句（总长 <= 180 字），避免实录碎成一屏
+      let merged = false;
+      if (prev && prev.role === nextRole && prev.text.length + cleanText.length <= 180) {
+        const parseSec = (t: string) => {
+          const parts = t.split(":").map(Number);
+          return parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : -999;
+        };
+        const gap = Math.abs(parseSec(p.ts) - parseSec(prev.ts));
+        if (gap <= 8) {
+          const sep = /[。！？!?，,；;]$/.test(prev.text) ? "" : "，";
+          prev.text = `${prev.text}${sep}${cleanText}`;
+          prev.ts = p.ts;
+          if (note) prev.audio_note = note;
+          merged = true;
+        }
+      }
+      if (!merged) {
+        list.push({
+          id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: nextRole,
+          text: cleanText,
+          ts: p.ts,
+          audio_note: note,
+        });
+      }
       await persistAllPositions();
       scrollTranscriptToBottom();
       // 收到新实录时，若开启自动分析且距上次分析已满间隔（或本场首次），立即触发实时分析
@@ -1560,12 +1582,71 @@ onMounted(async () => {
     onAudioSlice: async (p) => {
       for (const pos of positions.value) {
         const target = pos.candidates.find((c) => c.id === p.candidate_id);
-        if (target && p.signals.length) {
-          target.signals = [...p.signals, ...target.signals].slice(0, 24);
-          await persistAllPositions();
-          showToast(`原声对照复核完成（第 ${p.chunk_index} 段，新增 ${p.signals.length} 条）`);
-          break;
+        if (!target) continue;
+        let patchedCount = 0;
+        let backfilledCount = 0;
+
+        // 1. 将 Track B 词/句级纠错直接回写到最近 30 条实时对话实录
+        const corrs = p.corrections ?? [];
+        if (corrs.length && target.utterances.length) {
+          const startIdx = Math.max(0, target.utterances.length - 30);
+          for (let i = startIdx; i < target.utterances.length; i++) {
+            const u = target.utterances[i];
+            let changed = false;
+            for (const c of corrs) {
+              if (c.asr && c.actual && u.text.includes(c.asr)) {
+                u.text = u.text.split(c.asr).join(c.actual);
+                changed = true;
+              }
+            }
+            if (changed) {
+              u.audio_note = "已原声纠错";
+              patchedCount += 1;
+            }
+          }
         }
+
+        // 2. 若本时间窗原本 ASR 漏录/出字极少，把原声听出的清晰轮次补录进实时对话实录
+        const turns = p.cleaned_turns ?? [];
+        if (turns.length && (target.utterances.length === 0 || (patchedCount === 0 && target.utterances.length < 2))) {
+          const nowTs = new Date().toTimeString().slice(0, 8);
+          for (const t of turns) {
+            target.utterances.push({
+              id: `u-tb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              role: t.role === "interviewer" ? "interviewer" : "candidate",
+              text: t.text,
+              ts: nowTs,
+              audio_note: p.time_range ? `原声校对 ${p.time_range}` : "原声校对",
+            });
+            backfilledCount += 1;
+          }
+        }
+
+        if (p.signals.length) {
+          target.signals = [...p.signals, ...target.signals].slice(0, 24);
+        }
+        await persistAllPositions();
+        if (target.id === currentCand.value?.id) {
+          scrollTranscriptToBottom();
+        }
+        const summaryParts: string[] = [];
+        if (patchedCount > 0) summaryParts.push(`已就地纠错 ${patchedCount} 句`);
+        if (backfilledCount > 0) summaryParts.push(`原声补录 ${backfilledCount} 句`);
+        if (p.signals.length > 0) summaryParts.push(`雷达 +${p.signals.length}`);
+        if (summaryParts.length) {
+          showToast(`第 ${p.chunk_index} 段原声复核完成：${summaryParts.join(" · ")}`);
+        }
+
+        // 3. 若有纠错或补录落地，立即回灌触发一次实时分析（更新追问与五维分）
+        if (
+          (patchedCount > 0 || backfilledCount > 0) &&
+          target.id === currentCand.value?.id &&
+          autoAnalyze.value &&
+          !analyzing.value
+        ) {
+          void runLiveAnalysis(true);
+        }
+        break;
       }
     },
     onError: (msg) => {
@@ -1654,7 +1735,7 @@ onBeforeUnmount(() => {
           <svg class="brand-logo" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
           <span class="brand-title">Interview Copilot</span>
         </span>
-        <span class="brand-ver">v0.8.4</span>
+        <span class="brand-ver">v0.8.5</span>
       </div>
 
       <div class="tree-head">
@@ -2613,7 +2694,7 @@ onBeforeUnmount(() => {
               <span><kbd>⌘ / Ctrl + Shift + H</kbd> 切换伴随浮窗</span>
               <span><kbd>⌘ / Ctrl + K</kbd> 搜索候选人</span>
             </div>
-            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.4</div>
+            <div style="margin-top:6px;"><b>产品版本：</b>Interview Copilot Desktop v0.8.5</div>
             <div><b>出品署名：</b>M&amp;J Group（473276@qq.com）</div>
             <div><b>数据安全：</b>所有岗位标准、简历记录、录音 MP3 与配置文件均原子写入本机应用数据目录，不上传至任何第三方服务器。</div>
           </div>

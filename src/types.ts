@@ -212,10 +212,23 @@ export interface AsrStatusPayload {
   message: string;
 }
 
+export interface AsrCorrectionItem {
+  asr: string;
+  actual: string;
+}
+
+export interface CleanedTurn {
+  role: "interviewer" | "candidate" | string;
+  text: string;
+}
+
 export interface AudioSlicePayload {
   candidate_id: string;
   chunk_index: number;
+  time_range?: string;
   signals: RadarSignal[];
+  corrections?: AsrCorrectionItem[];
+  cleaned_turns?: CleanedTurn[];
 }
 
 export interface AsrEventPayload {

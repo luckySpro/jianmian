@@ -1,7 +1,7 @@
 use crate::cli_detect::find_binary;
 use crate::config::AppConfig;
 use crate::domain::RadarSignal;
-use crate::engine;
+use crate::engine::{self, AsrCorrectionItem, CleanedTurn};
 use crate::storage::app_data_dir;
 use crate::voiceprint::{AudioRingBuffer, VoiceprintManager};
 use base64::Engine as _;
@@ -44,7 +44,10 @@ pub struct AsrStatusPayload {
 pub struct AudioSlicePayload {
     pub candidate_id: String,
     pub chunk_index: usize,
+    pub time_range: String,
     pub signals: Vec<RadarSignal>,
+    pub corrections: Vec<AsrCorrectionItem>,
+    pub cleaned_turns: Vec<CleanedTurn>,
 }
 
 struct TrackBState {
@@ -141,7 +144,7 @@ fn spawn_track_b_slice(job: TrackBJob) {
             },
         );
 
-        if let Ok(signals) = engine::review_audio_slice_with_asr(
+        if let Ok(review) = engine::review_audio_slice_with_asr(
             &job.cfg,
             &target.display().to_string(),
             &job.candidate_name,
@@ -150,13 +153,19 @@ fn spawn_track_b_slice(job: TrackBJob) {
         )
         .await
         {
-            if !signals.is_empty() {
+            if !review.signals.is_empty()
+                || !review.corrections.is_empty()
+                || !review.cleaned_turns.is_empty()
+            {
                 let _ = job.app.emit(
                     "audio-calibration",
                     AudioSlicePayload {
                         candidate_id: job.candidate_id,
                         chunk_index: job.chunk_index,
-                        signals,
+                        time_range: job.time_range,
+                        signals: review.signals,
+                        corrections: review.corrections,
+                        cleaned_turns: review.cleaned_turns,
                     },
                 );
             }

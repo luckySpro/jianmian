@@ -813,7 +813,7 @@ pub async fn analyze_audio_file(
     let total = chunk_files.len();
     for (idx, cf) in chunk_files.iter().enumerate() {
         let range = format!("第 {}/{} 段", idx + 1, total);
-        let sigs = review_audio_slice_with_asr(
+        let rev = review_audio_slice_with_asr(
             cfg,
             &cf.display().to_string(),
             &cand.name,
@@ -821,19 +821,38 @@ pub async fn analyze_audio_file(
             &full_asr,
         )
         .await?;
-        all_signals.extend(sigs);
+        all_signals.extend(rev.signals);
     }
     Ok(all_signals)
 }
 
-/// 将单个原声切片 MP3 与对应时间窗的 ASR 逐字稿一起送给大模型逐句对照复核
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AsrCorrectionItem {
+    pub asr: String,
+    pub actual: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanedTurn {
+    pub role: String, // "interviewer" | "candidate"
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioSliceReview {
+    pub signals: Vec<RadarSignal>,
+    pub corrections: Vec<AsrCorrectionItem>,
+    pub cleaned_turns: Vec<CleanedTurn>,
+}
+
+/// 将单个原声切片 MP3 与对应时间窗的 ASR 逐字稿一起送给大模型逐句对照复核，返回校准信号 + 词级纠错 + 清晰对话补录
 pub async fn review_audio_slice_with_asr(
     cfg: &AppConfig,
     audio_path: &str,
     candidate_name: &str,
     time_range: &str,
     asr_window_text: &str,
-) -> Result<Vec<RadarSignal>, String> {
+) -> Result<AudioSliceReview, String> {
     if cfg.analyzer_backend != "agy" {
         return Err("原声对照 ASR 复核当前仅支持 Antigravity CLI (agy) 引擎".to_string());
     }
@@ -850,15 +869,17 @@ pub async fn review_audio_slice_with_asr(
     let prompt = format!(
         "请先调用 `read_file` 亲耳精听候选人 {} 的面试原声录音切片（{}）：{}\n\n\
         【同一时间段的实时 ASR 识别文本（请逐句对照原声复核）】\n{}\n\n\
-        请输出 4 类结构化校准结果：\n\
-        1. asr_corrections：ASR 误听/漏字/角色听反的纠错（原 ASR → 原声实际内容）\n\
-        2. tone_signals：语气信号（自信流畅/明显犹豫/疑似照念/回避转折）\n\
-        3. verified_facts：原声核实的关键事实\n\
-        4. risk_flags：风险预警\n\n\
+        请输出 5 类结构化校准结果：\n\
+        1. asr_corrections：ASR 误听/错别字/技术术语纠错（原 ASR 错误片段 → 原声实际内容，尽量给精确可替换的词或短句）\n\
+        2. cleaned_turns：按真实原声整理后的清晰对话轮次（role 只能是 \"interviewer\" 或 \"candidate\"，合并碎句、修正错别字与角色，若该时段全是静音则输出空数组）\n\
+        3. tone_signals：语气信号（自信流畅/明显犹豫/疑似照念/回避转折）\n\
+        4. verified_facts：原声核实的关键事实\n\
+        5. risk_flags：风险预警\n\n\
         严格只输出合法 JSON：\n\
         {{\n\
           \"audio_summary\": \"一句话总结该段原声复核结论\",\n\
-          \"asr_corrections\": [{{\"asr\": \"误听词\", \"actual\": \"实际原声\", \"note\": \"简述\"}}],\n\
+          \"asr_corrections\": [{{\"asr\": \"原ASR误听词或短句\", \"actual\": \"实际原声\", \"note\": \"简述\"}}],\n\
+          \"cleaned_turns\": [{{\"role\": \"interviewer|candidate\", \"text\": \"纠错整理后的完整原话\"}}],\n\
           \"tone_signals\": [{{\"tag\": \"标签\", \"detail\": \"依据\"}}],\n\
           \"verified_facts\": [\"事实1\"],\n\
           \"risk_flags\": [\"风险1\"]\n\
@@ -879,16 +900,39 @@ pub async fn review_audio_slice_with_asr(
     .await?;
     let val = extract_json_value(&raw)?;
     let mut out: Vec<RadarSignal> = Vec::new();
+    let mut corrections: Vec<AsrCorrectionItem> = Vec::new();
+    let mut cleaned_turns: Vec<CleanedTurn> = Vec::new();
 
     if let Some(arr) = val["asr_corrections"].as_array() {
         for item in arr {
             let asr = item["asr"].as_str().unwrap_or("").trim();
             let actual = item["actual"].as_str().unwrap_or("").trim();
+            if !asr.is_empty() && !actual.is_empty() && asr != actual {
+                corrections.push(AsrCorrectionItem {
+                    asr: asr.to_string(),
+                    actual: actual.to_string(),
+                });
+            }
             if !asr.is_empty() || !actual.is_empty() {
                 out.push(RadarSignal {
                     kind: "warn".to_string(),
                     title: format!("ASR 纠错 ({time_range})"),
                     detail: format!("「{asr}」→「{actual}」{}", item["note"].as_str().map(|s| if s.is_empty() { String::new() } else { format!("（{s}）") }).unwrap_or_default()),
+                });
+            }
+        }
+    }
+    if let Some(arr) = val["cleaned_turns"].as_array() {
+        for item in arr {
+            let text = item["text"].as_str().unwrap_or("").trim();
+            if !text.is_empty() {
+                let role = match item["role"].as_str().unwrap_or("candidate").trim() {
+                    "interviewer" | "面试官" => "interviewer",
+                    _ => "candidate",
+                };
+                cleaned_turns.push(CleanedTurn {
+                    role: role.to_string(),
+                    text: text.to_string(),
                 });
             }
         }
@@ -937,7 +981,11 @@ pub async fn review_audio_slice_with_asr(
             });
         }
     }
-    Ok(out)
+    Ok(AudioSliceReview {
+        signals: out,
+        corrections,
+        cleaned_turns,
+    })
 }
 
 /// 从粘贴的 JD 文本或导入的 PDF 岗位文件自动拆解结构化 Rubric
