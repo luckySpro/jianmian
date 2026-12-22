@@ -27,3 +27,25 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# 本地声纹模型推理（纯 Rust，无需随包附带动态库）
+tract-onnx = "0.23"
+rustfft = "6"
+
+# 声纹推理在未优化构建下慢几十倍，开发和测试时也优化相关依赖
+[profile.dev.package.tract-core]
+opt-level = 3
+
+[profile.dev.package.tract-data]
+opt-level = 3
+
+[profile.dev.package.tract-linalg]
+opt-level = 3
+
+[profile.dev.package.ndarray]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3
+
+[profile.dev.package.half]
+opt-level = 3

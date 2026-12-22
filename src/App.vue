@@ -89,6 +89,8 @@ const positionsLoaded = ref(false);
 const audioMode = ref<"single" | "dual">("single");
 const autoAnalyze = ref(true);
 const voiceprints = ref<VoiceprintSummary[]>([]);
+const usableVoiceprints = computed(() => voiceprints.value.filter((v) => !v.outdated));
+const outdatedVoiceprints = computed(() => voiceprints.value.filter((v) => v.outdated));
 const enrollingRemain = ref(0);
 
 const analyzing = ref(false);
@@ -828,9 +830,11 @@ async function startListening() {
     showToast(
       audioMode.value === "dual"
         ? "已启动线上双轨（麦=面试官 / 共享音频=候选人）"
-        : voiceprints.value.length
-        ? "已启动单麦声纹识别（匹配已录面试官声纹）"
-        : "已启动单麦盲聚类（未录声纹，自动区分双人）"
+        : outdatedVoiceprints.value.length
+        ? `已启动收听，但 ${outdatedVoiceprints.value.map((v) => v.label).join("、")} 的声纹需要重新录入，暂时无法识别`
+        : usableVoiceprints.value.length
+        ? "已启动单麦声纹识别（匹配上的是面试官，其余均为候选人）"
+        : "已启动单麦收听（未录声纹，第一个说话的人按面试官处理）"
     );
   } catch (e) {
     micRecorder.stop();
@@ -1683,9 +1687,10 @@ onMounted(async () => {
       else if (p.source === "voiceprint") {
         note = p.speaker_label
           ? `声纹 · ${p.speaker_label} ${p.similarity.toFixed(2)}`
-          : `声纹 ${p.similarity.toFixed(2)}`;
+          : `非面试官 ${p.similarity.toFixed(2)}`;
       } else if (p.source === "semantic") note = "语义智能判定";
       else if (p.source === "cluster") note = `聚类 ${p.similarity.toFixed(2)}`;
+      else if (p.source === "fallback") note = "声音过短，默认候选人";
       const nextRole = p.role === "interviewer" ? "interviewer" : "candidate";
       const cleanText = p.text.trim();
       const list = cand.utterances;
@@ -1979,12 +1984,12 @@ onBeforeUnmount(() => {
       <div class="sidebar-dock">
         <button
           class="dock-vp"
-          :class="{ on: voiceprints.length > 0 }"
-          :title="voiceprints.length ? `已录 ${voiceprints.length} 个面试官声纹，点击管理/录入` : '点击管理或录入面试官声纹（含姓名与试音词）'"
+          :class="{ on: usableVoiceprints.length > 0 }"
+          :title="outdatedVoiceprints.length ? `${outdatedVoiceprints.length} 个面试官声纹需要重新录入，点击处理` : voiceprints.length ? `已录 ${voiceprints.length} 个面试官声纹，点击管理/录入` : '点击管理或录入面试官声纹（含姓名与试音词）'"
           @click="vpModalOpen = true"
         >
-          <i class="status-dot" :class="{ on: voiceprints.length > 0 }"></i>
-          <span>{{ enrollingRemain > 0 ? `录音 ${enrollingRemain}s` : voiceprints.length ? `声纹(${voiceprints.length})` : "声纹管理" }}</span>
+          <i class="status-dot" :class="{ on: usableVoiceprints.length > 0 }"></i>
+          <span>{{ enrollingRemain > 0 ? `录音 ${enrollingRemain}s` : outdatedVoiceprints.length ? "声纹需重录" : voiceprints.length ? `声纹(${voiceprints.length})` : "声纹管理" }}</span>
         </button>
 
         <div class="dock-icons">
@@ -2809,8 +2814,8 @@ onBeforeUnmount(() => {
               <input v-model="config.dashscope_asr_model" />
             </label>
             <label class="field">
-              <span>单麦声纹匹配阈值（{{ config.vp_threshold.toFixed(2) }}，越高越严格）</span>
-              <input v-model.number="config.vp_threshold" type="range" min="0.25" max="0.95" step="0.01" />
+              <span>面试官声纹匹配阈值（{{ config.speaker_threshold.toFixed(2) }}，默认 0.40；候选人被认成面试官就调高，反之调低）</span>
+              <input v-model.number="config.speaker_threshold" type="range" min="0.2" max="0.7" step="0.01" />
             </label>
             <label class="field">
               <span>文字自动分析 / 原声切片间隔（秒）</span>
@@ -3032,9 +3037,12 @@ onBeforeUnmount(() => {
             <button v-if="voiceprints.length" class="btn-mini" @click="clearVoiceprints">全部清空</button>
           </div>
           <div v-if="!voiceprints.length" class="muted-xs" style="padding:10px 0;">
-            暂无已录声纹（未录入时单麦模式会自动使用在线盲聚类区分双人）。
+            暂无已录声纹。请把所有面试官都录入，收听时匹配不上的声音会判定为候选人。
           </div>
-          <div v-else class="vp-list">
+          <div v-if="outdatedVoiceprints.length" class="muted-xs" style="padding:4px 0 8px;color:var(--warn);">
+            识别模型已升级，标为「需重新录入」的声纹不再参与识别。请删除后重新录入。
+          </div>
+          <div v-if="voiceprints.length" class="vp-list">
             <div v-for="vp in voiceprints" :key="vp.id" class="vp-item">
               <template v-if="vpEditingId === vp.id">
                 <input
@@ -3049,8 +3057,9 @@ onBeforeUnmount(() => {
               </template>
               <template v-else>
                 <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-                  <i class="status-dot on"></i>
+                  <i class="status-dot" :class="{ on: !vp.outdated }"></i>
                   <b class="truncate">{{ vp.label }}</b>
+                  <span v-if="vp.outdated" class="focus-chip warn-chip">需重新录入</span>
                   <span class="muted-xs num">{{ vp.created_at }}</span>
                 </div>
                 <div style="display:flex;gap:6px;flex-shrink:0;">

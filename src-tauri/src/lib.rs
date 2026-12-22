@@ -5,6 +5,7 @@ mod domain;
 mod engine;
 mod export;
 mod jj_client;
+mod speaker_embed;
 mod storage;
 mod update;
 mod voiceprint;

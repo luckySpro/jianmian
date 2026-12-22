@@ -8,7 +8,8 @@
 - **多引擎模型配置与本地 CLI 探测**：桌面端自动补全 Homebrew / ServBay / nvm / `~/.local/bin` / `~/.gemini/bin` 路径，一键探测 `agy`、`claude`、`codex`、`gemini`、`ollama`、`ffmpeg`、`pdftotext`；支持主 CLI 失败时自动无缝兜底到 OpenAI 兼容接口（vLLM / DeepSeek 等），并提供一键连通性与 `agy login --status` 检测。
 - **实时流式 ASR + 双模式谈话人识别**：
   - 直连阿里云百炼 `paraformer-realtime-v2` WebSocket（握手缓冲、断线自动重连最多 10 次、时间偏移对齐、实时 MP3 归档）。
-  - **单麦声纹 / 盲聚类**：纯 Rust 24 维 Mel 频谱 + CMVN 声纹，支持 5 秒录入面试官声纹与阈值调节；未录声纹自动启用在线双质心盲聚类。
+  - **单麦声纹**：内置 3D-Speaker CAM++ 中文声纹模型（Apache-2.0，约 15MB，纯 Rust 本地推理，不上传声音）。每句转写按标点和停顿分段识别，一句里换了人会自动拆开；匹配上已录声纹的是面试官，其余均为候选人。未录声纹时以第一个说话的人为面试官。
+  - 模型文件 `src-tauri/assets/campplus_zh_16k.onnx` 取自 npm 包 `ptmaker-voiceprint-campplus@1.0.0`，SHA-256 `761e18a075c33a34ffe3b68abf1af5f139fe2bb8707f0ef6009eca6f77ac54e2`。
   - **线上双轨**：麦克风 = 面试官，共享会议窗口/标签页音频 = 候选人，零串音。
 - **双通道并行分析 + 原声对照 ASR 复核**：
   - **Track A**：按间隔（默认 15s）或手动「立即追问」增量输出下一句追问、五维实时评分（支持手动滑块微调）与简历核验雷达。
