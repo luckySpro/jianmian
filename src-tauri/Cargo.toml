@@ -1,6 +1,6 @@
 [package]
 name = "interview-copilot-desktop"
-version = "1.0.0"
+version = "1.1.0"
 description = "Interview Copilot 跨平台实时面试副驾"
 authors = ["M&J Group <473276@qq.com>"]
 edition = "2021"
