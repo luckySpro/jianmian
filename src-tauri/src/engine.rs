@@ -1,6 +1,6 @@
 use crate::cli_detect::find_binary;
 use crate::config::AppConfig;
-use crate::domain::{Candidate, DimensionScore, FiveScores, RadarSignal, Rubric, SuggestedQuestion};
+use crate::domain::{conclusion_label, round_label, Candidate, DimensionScore, FiveScores, RadarSignal, Rubric, SuggestedQuestion};
 use crate::qwen;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -361,6 +361,7 @@ fn build_system_prompt(cand: &Candidate, rubric: &Rubric) -> String {
         姓名：{}（{}）｜场次：{}｜初评：{}（{}）\n\
         初步画像：{}\n\
         重点核查项：\n{}\n\n\
+        {}\
         【简历正文】\n{}",
         render_rubric(rubric),
         cand.name,
@@ -370,8 +371,29 @@ fn build_system_prompt(cand: &Candidate, rubric: &Rubric) -> String {
         cand.role_tag,
         cand.summary,
         focus,
+        render_rounds(cand),
         resume_excerpt
     )
+}
+
+/// 当前轮次与前面轮次的结论，让后续轮次接着问，而不是从头再来
+fn render_rounds(cand: &Candidate) -> String {
+    let mut out = format!("【当前轮次】{}\n", round_label(&cand.current_round));
+    for r in &cand.rounds {
+        out.push_str(&format!(
+            "【{}结果】结论：{}；定性：{}；小结：{}\n",
+            round_label(&r.key),
+            conclusion_label(&r.conclusion),
+            r.verdict,
+            r.progress_summary
+        ));
+        for s in r.signals.iter().filter(|s| s.is_open_doubt() || !s.resolution.is_empty()) {
+            out.push_str(&s.to_line());
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    out
 }
 
 fn read_dim(v: &Value, key: &str, fallback: &DimensionScore) -> DimensionScore {
@@ -433,7 +455,7 @@ pub async fn analyze_live(
             .signals
             .iter()
             .take(6)
-            .map(|s| format!("- [{}] {}: {}", s.kind, s.title, s.detail))
+            .map(|s| s.to_line())
             .collect::<Vec<_>>()
             .join("\n");
         format!("\n\n【Track B 原声校准与核验提示（请重点采信并回灌）】\n{joined}")
@@ -521,6 +543,21 @@ pub async fn analyze_live(
         String::new()
     };
 
+    // 已提示过的存疑：避免每次刷新都换个说法重复报同一个问题
+    let known_doubts = cand
+        .signals
+        .iter()
+        .filter(|s| s.is_open_doubt() || !s.resolution.is_empty())
+        .take(16)
+        .map(|s| s.to_line())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let doubt_block = if known_doubts.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n【已提示过的存疑（resume_checks 只写新发现，不要换说法重复；未处理的优先安排追问）】\n{known_doubts}")
+    };
+
     // 4. 双轨出题要求 & 判别要点 & 自定义纪律
     let mut strategy_rules = Vec::new();
     if cfg.q_dual_track_mode {
@@ -566,7 +603,7 @@ pub async fn analyze_live(
 
     let sys = build_system_prompt(cand, rubric);
     let user = format!(
-        "{stage_hint}{baseline_block}{asked_block}{blindspot_block}{strategy_block}\n\n以下是实时面试逐字稿：\n{transcript}{audio_notes}\n\n\
+        "{stage_hint}{baseline_block}{asked_block}{blindspot_block}{doubt_block}{strategy_block}\n\n以下是实时面试逐字稿：\n{transcript}{audio_notes}\n\n\
         请严格输出如下 JSON：\n\
         {{\n\
           \"progress_summary\": \"一句话总结当前聊到哪、整体印象\",\n\
@@ -635,6 +672,7 @@ pub async fn analyze_live(
                         kind: kind.to_string(),
                         title: format!("{tag} · {point}"),
                         detail: evidence.to_string(),
+                        ..Default::default()
                     })
                 })
                 .collect()
@@ -768,7 +806,7 @@ pub async fn generate_final_report(
     } else {
         cand.signals
             .iter()
-            .map(|s| format!("- [{}] {}：{}", s.kind, s.title, s.detail))
+            .map(|s| s.to_line())
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -1084,6 +1122,7 @@ async fn review_audio_slice(
                     kind: "warn".to_string(),
                     title: format!("ASR 纠错 ({time_range})"),
                     detail: format!("「{asr}」→「{actual}」{}", item["note"].as_str().map(|s| if s.is_empty() { String::new() } else { format!("（{s}）") }).unwrap_or_default()),
+                    ..Default::default()
                 });
             }
         }
@@ -1114,6 +1153,7 @@ async fn review_audio_slice(
                     kind: "ok".to_string(),
                     title: format!("语气 · {tag} ({time_range})"),
                     detail: detail.to_string(),
+                    ..Default::default()
                 });
             }
         }
@@ -1125,6 +1165,7 @@ async fn review_audio_slice(
                     kind: "ok".to_string(),
                     title: format!("原声核实 ({time_range})"),
                     detail: s.to_string(),
+                    ..Default::default()
                 });
             }
         }
@@ -1136,6 +1177,7 @@ async fn review_audio_slice(
                     kind: "danger".to_string(),
                     title: format!("风险预警 ({time_range})"),
                     detail: s.to_string(),
+                    ..Default::default()
                 });
             }
         }
@@ -1146,6 +1188,7 @@ async fn review_audio_slice(
                 kind: "ok".to_string(),
                 title: format!("原声复核 ({time_range})"),
                 detail: sum.to_string(),
+                ..Default::default()
             });
         }
     }
