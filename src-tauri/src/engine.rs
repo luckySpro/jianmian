@@ -37,7 +37,7 @@ pub struct ParsedResumeMeta {
 
 fn has_effort_suffix(model: &str) -> bool {
     let lower = model.trim().to_lowercase();
-    ["-none", "-low", "-medium", "-high", "-xhigh", "-max"]
+    ["-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max"]
         .iter()
         .any(|suf| lower.ends_with(suf))
 }
@@ -269,7 +269,8 @@ async fn invoke_llm_once(
                 "--print-timeout".to_string(),
                 format!("{timeout_sec}s"),
             ];
-            if !has_effort_suffix(model) {
+            // Orchestrator 没有思考强度选项
+            if !has_effort_suffix(model) && !model.contains("orchestrator") {
                 args.push("--effort".to_string());
                 args.push("low".to_string());
             }
