@@ -1,18 +1,18 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import {
-  avgFiveNum,
   CONCLUSION_LABELS,
-  DIMENSIONS,
   isDoubt,
   openDoubts,
   ROUND_LABELS,
 } from "../rounds";
-import type { Candidate, InterviewRound, RadarSignal, RoundConclusion, RoundKey } from "../types";
+import { dimScore, isRated, weightedAvg, weightShare } from "../dimensions";
+import type { Candidate, InterviewRound, RadarSignal, RoundConclusion, RoundKey, ScoreDimension } from "../types";
 
 const props = defineProps<{
   record: Candidate | InterviewRound;
   roundKey: RoundKey;
+  dimensions: ScoreDimension[];
   conclusion: RoundConclusion;
   endedAt: string;
   candidateName: string;
@@ -33,7 +33,7 @@ const emit = defineEmits<{
 
 const CONCLUSIONS: RoundConclusion[] = ["pass", "", "reject"];
 
-const avg = computed(() => avgFiveNum(props.record.scores));
+const avg = computed(() => weightedAvg(props.record.scores, props.dimensions));
 const open = computed(() => openDoubts(props.record.signals));
 const handled = computed(() => props.record.signals.filter((s) => isDoubt(s) && s.resolution));
 const facts = computed(() => props.record.signals.filter((s) => !isDoubt(s)));
@@ -70,11 +70,11 @@ const empty = computed(
         <p v-if="record.progress_summary" class="rf-text">{{ record.progress_summary }}</p>
         <p v-if="empty" class="rf-dim">本轮还没有面试内容，下面的分数来自简历初评或上一轮。</p>
         <div class="rf-dims">
-          <div v-for="d in DIMENSIONS" :key="d.key" class="rf-dim-row">
-            <span>{{ d.label }}</span>
-            <span class="rf-bar"><i :style="{ width: `${record.scores[d.key].score * 10}%` }"></i></span>
-            <b class="num">{{ record.scores[d.key].score > 0.05 ? record.scores[d.key].score.toFixed(1) : "待评" }}</b>
-            <span class="rf-dim rf-note">{{ record.scores[d.key].note }}</span>
+          <div v-for="d in dimensions" :key="d.key" class="rf-dim-row">
+            <span :title="`${d.name} · 权重 ${weightShare(d, dimensions)}`">{{ d.name }}</span>
+            <span class="rf-bar"><i :style="{ width: `${dimScore(record.scores, d.key).score * 10}%` }"></i></span>
+            <b class="num">{{ isRated(dimScore(record.scores, d.key).score) ? dimScore(record.scores, d.key).score.toFixed(1) : "待评" }}</b>
+            <span class="rf-dim rf-note">{{ dimScore(record.scores, d.key).note }}</span>
           </div>
         </div>
         <div v-if="record.jj_dim_scores?.length" class="rf-dims rf-split">

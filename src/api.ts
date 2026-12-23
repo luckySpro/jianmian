@@ -391,9 +391,9 @@ export async function pickAndImportResumePdf(): Promise<Candidate | null> {
   return null;
 }
 
-export async function exportMarkdownToFile(candidate: Candidate): Promise<string | null> {
+export async function exportMarkdownToFile(candidate: Candidate, rubric: Rubric): Promise<string | null> {
   const md = isTauri()
-    ? await invoke<string>("cmd_export_markdown", { candidate })
+    ? await invoke<string>("cmd_export_markdown", { candidate, rubric })
     : `# 面试纪要：${candidate.name}\n\n${candidate.final_report || candidate.verdict}`;
   const fullContent = candidate.final_report
     ? `${candidate.final_report}\n\n---\n\n${md}`

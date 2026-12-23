@@ -2,6 +2,7 @@ use crate::cli_detect::find_binary;
 use crate::storage::{app_data_dir, atomic_write_json, daily_snapshot, read_json};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
@@ -20,6 +21,26 @@ pub struct Rubric {
     pub custom_questions: Vec<String>,
     #[serde(default)]
     pub extra_notes: String,
+    /// 本岗位的评分维度与权重
+    #[serde(default = "default_dimensions")]
+    pub dimensions: Vec<ScoreDimension>,
+}
+
+impl Rubric {
+    /// 实际生效的评分维度；配置为空时退回默认五维
+    pub fn dims(&self) -> Vec<ScoreDimension> {
+        let dims: Vec<_> = self
+            .dimensions
+            .iter()
+            .filter(|d| !d.key.is_empty() && !d.name.trim().is_empty())
+            .cloned()
+            .collect();
+        if dims.is_empty() {
+            default_dimensions()
+        } else {
+            dims
+        }
+    }
 }
 
 impl Default for Rubric {
@@ -36,38 +57,126 @@ impl Default for Rubric {
                 "能否接受项目交付期间 1–2 个月左右的短期出差或客户现场驻场？".to_string(),
             ],
             extra_notes: String::new(),
+            dimensions: default_dimensions(),
         }
     }
+}
+
+/// 岗位的一个评分维度。key 是评分的存储键，改名不影响已有评分
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScoreDimension {
+    pub key: String,
+    pub name: String,
+    /// 相对权重，不要求合计 100；0 表示只打分、不计入均分
+    #[serde(default = "default_weight")]
+    pub weight: f32,
+    /// 评分标准，写进提示词
+    #[serde(default)]
+    pub criteria: String,
+}
+
+fn default_weight() -> f32 {
+    20.0
+}
+
+const LEGACY_DIMENSIONS: [(&str, &str); 5] = [
+    ("tech_base", "专业底子"),
+    ("ai_leverage", "AI 提效"),
+    ("coachable", "可塑性"),
+    ("grit", "抗压吃苦"),
+    ("fde_pm", "FDE 潜质"),
+];
+
+/// 旧岗位没有维度配置，沿用原来的五维等权
+pub fn default_dimensions() -> Vec<ScoreDimension> {
+    LEGACY_DIMENSIONS
+        .iter()
+        .map(|(key, name)| ScoreDimension {
+            key: key.to_string(),
+            name: name.to_string(),
+            weight: default_weight(),
+            criteria: String::new(),
+        })
+        .collect()
+}
+
+/// 由 AI 或 jj-core 给出的 (名称, 权重, 评分标准) 生成维度：去重、最多 8 个、权重折算成合计约 100
+pub fn build_dimensions(items: Vec<(String, Option<f64>, String)>) -> Vec<ScoreDimension> {
+    let mut kept: Vec<(String, Option<f64>, String)> = Vec::new();
+    for (name, weight, criteria) in items {
+        let name = name.trim().to_string();
+        if !name.is_empty() && kept.len() < 8 && kept.iter().all(|k| k.0 != name) {
+            kept.push((name, weight.filter(|w| w.is_finite() && *w > 0.0), criteria.trim().to_string()));
+        }
+    }
+    // 缺权重的按其余维度的平均值补
+    let known: Vec<f64> = kept.iter().filter_map(|k| k.1).collect();
+    let fill = if known.is_empty() { 1.0 } else { known.iter().sum::<f64>() / known.len() as f64 };
+    let total: f64 = kept.iter().map(|k| k.1.unwrap_or(fill)).sum();
+    kept.into_iter()
+        .map(|(name, weight, criteria)| ScoreDimension {
+            key: LEGACY_DIMENSIONS
+                .iter()
+                .find(|(_, n)| *n == name)
+                .map(|(k, _)| k.to_string())
+                .unwrap_or_else(|| format!("dim_{}", &Uuid::new_v4().simple().to_string()[..8])),
+            name,
+            weight: (weight.unwrap_or(fill) / total * 100.0).round().max(1.0) as f32,
+            criteria,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DimensionScore {
     pub score: f32,
+    #[serde(default)]
     pub note: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FiveScores {
-    pub tech_base: DimensionScore,
-    pub ai_leverage: DimensionScore,
-    pub coachable: DimensionScore,
-    pub grit: DimensionScore,
-    pub fde_pm: DimensionScore,
-}
-
-impl Default for FiveScores {
+impl Default for DimensionScore {
     fn default() -> Self {
-        let def = || DimensionScore {
+        Self {
             score: 0.0,
             note: "待考察".to_string(),
-        };
-        Self {
-            tech_base: def(),
-            ai_leverage: def(),
-            coachable: def(),
-            grit: def(),
-            fde_pm: def(),
         }
+    }
+}
+
+/// 维度 key → 评分。旧数据的五维对象可以直接按此读取
+pub type Scores = BTreeMap<String, DimensionScore>;
+
+/// 新候选人的空评分。保留旧五维的键，退回旧版本时仍能读取数据文件
+pub fn default_scores() -> Scores {
+    LEGACY_DIMENSIONS
+        .iter()
+        .map(|(key, _)| (key.to_string(), DimensionScore::default()))
+        .collect()
+}
+
+pub fn dim_score(scores: &Scores, dim: &ScoreDimension) -> DimensionScore {
+    scores.get(&dim.key).cloned().unwrap_or_default()
+}
+
+/// 按权重计算均分，待评维度不参与；没有可计分的维度时返回 None
+pub fn weighted_avg(scores: &Scores, dims: &[ScoreDimension]) -> Option<f64> {
+    let (mut sum, mut total) = (0.0, 0.0);
+    for d in dims {
+        let score = dim_score(scores, d).score as f64;
+        let weight = d.weight as f64;
+        if score > 0.05 && weight > 0.0 {
+            sum += score * weight;
+            total += weight;
+        }
+    }
+    (total > 0.0).then(|| sum / total)
+}
+
+/// 分数的展示文本，未评显示「待评」
+pub fn score_text(score: Option<f64>) -> String {
+    match score {
+        Some(s) if s > 0.05 => format!("{s:.1}"),
+        _ => "待评".to_string(),
     }
 }
 
@@ -171,7 +280,7 @@ pub struct Candidate {
     pub summary: String,
     pub verdict: String,
     pub focus_points: Vec<String>,
-    pub scores: FiveScores,
+    pub scores: Scores,
     pub next_questions: Vec<SuggestedQuestion>,
     pub signals: Vec<RadarSignal>,
     pub utterances: Vec<Utterance>,
@@ -188,7 +297,7 @@ pub struct Candidate {
     pub asked_questions: Vec<String>,
     #[serde(default)]
     pub covered_rubric_questions: Vec<String>,
-    /// v2 口径红线必核项（不计入五维加权分，一票否决）
+    /// v2 口径红线必核项（不计入维度加权分，一票否决）
     #[serde(default)]
     pub veto_checks: Vec<VetoCheck>,
     /// jj-core 初筛匹配结果快照（供面后 interview-assess 重算）
@@ -205,7 +314,7 @@ pub struct Candidate {
     pub jj_dim_scores: Vec<JjDimScore>,
     /// 简历初评基准分快照（面试中实时重计后保留对照，用于展示「初评 → 实时」涨跌）
     #[serde(default)]
-    pub initial_scores: Option<FiveScores>,
+    pub initial_scores: Option<Scores>,
     /// 当前轮次："first" | "second" | "final"，旧数据为空时按初面处理
     #[serde(default)]
     pub current_round: String,
@@ -231,9 +340,12 @@ pub struct InterviewRound {
     pub conclusion: String, // "" 待定 | "pass" | "reject"
     #[serde(default)]
     pub verdict: String,
-    pub scores: FiveScores,
+    pub scores: Scores,
+    /// 归档时的评分维度快照，之后调整岗位标准不影响这一轮；为空时按岗位当前维度
     #[serde(default)]
-    pub initial_scores: Option<FiveScores>,
+    pub dimensions: Vec<ScoreDimension>,
+    #[serde(default)]
+    pub initial_scores: Option<Scores>,
     #[serde(default)]
     pub score_source: String,
     #[serde(default)]
@@ -306,13 +418,13 @@ pub fn demo_candidates() -> Vec<Candidate> {
                 "独立架构权衡".to_string(),
                 "1–2月驻场接受度".to_string(),
             ],
-            scores: FiveScores {
-                tech_base: DimensionScore { score: 8.5, note: "排障逻辑扎实".to_string() },
-                ai_leverage: DimensionScore { score: 9.0, note: "深度自费实战".to_string() },
-                coachable: DimensionScore { score: 8.0, note: "务实不硬编".to_string() },
-                grit: DimensionScore { score: 8.5, note: "有驻场经验".to_string() },
-                fde_pm: DimensionScore { score: 7.5, note: "待追问沟通".to_string() },
-            },
+            scores: Scores::from([
+                ("tech_base".to_string(), DimensionScore { score: 8.5, note: "排障逻辑扎实".to_string() }),
+                ("ai_leverage".to_string(), DimensionScore { score: 9.0, note: "深度自费实战".to_string() }),
+                ("coachable".to_string(), DimensionScore { score: 8.0, note: "务实不硬编".to_string() }),
+                ("grit".to_string(), DimensionScore { score: 8.5, note: "有驻场经验".to_string() }),
+                ("fde_pm".to_string(), DimensionScore { score: 7.5, note: "待追问沟通".to_string() }),
+            ]),
             next_questions: vec![
                 SuggestedQuestion {
                     category: "FDE 潜质 · 客户沟通".to_string(),
@@ -408,13 +520,13 @@ pub fn demo_candidates() -> Vec<Candidate> {
             summary: "5 年 Go/Java 后端经验，近期开始用 Cursor 补齐前端能力，抗压能力强。".to_string(),
             verdict: "重点推进".to_string(),
             focus_points: vec!["前端交付独立性".to_string(), "AI 提效真实深度".to_string()],
-            scores: FiveScores {
-                tech_base: DimensionScore { score: 8.0, note: "后端基础稳".to_string() },
-                ai_leverage: DimensionScore { score: 7.0, note: "刚起步用 Agent".to_string() },
-                coachable: DimensionScore { score: 7.5, note: "沟通直接".to_string() },
-                grit: DimensionScore { score: 8.0, note: "能扛上线压力".to_string() },
-                fde_pm: DimensionScore { score: 7.0, note: "有跨团队协作".to_string() },
-            },
+            scores: Scores::from([
+                ("tech_base".to_string(), DimensionScore { score: 8.0, note: "后端基础稳".to_string() }),
+                ("ai_leverage".to_string(), DimensionScore { score: 7.0, note: "刚起步用 Agent".to_string() }),
+                ("coachable".to_string(), DimensionScore { score: 7.5, note: "沟通直接".to_string() }),
+                ("grit".to_string(), DimensionScore { score: 8.0, note: "能扛上线压力".to_string() }),
+                ("fde_pm".to_string(), DimensionScore { score: 7.0, note: "有跨团队协作".to_string() }),
+            ]),
             next_questions: vec![SuggestedQuestion {
                 category: "AI 真伪".to_string(),
                 question: "你用 Cursor 写前端时，遇到样式错乱或状态同步 Bug 一般怎么让它修？".to_string(),
@@ -497,7 +609,7 @@ pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
         },
         verdict: "待面试".to_string(),
         focus_points: vec!["核查简历核心项目真实职责".to_string(), "考察 AI 工具使用深度".to_string()],
-        scores: FiveScores::default(),
+        scores: default_scores(),
         next_questions: vec![SuggestedQuestion {
             category: "开场抽检".to_string(),
             question: "挑一个你简历里最有成就感的项目，讲讲你在里面亲手解决的最难的一个问题。".to_string(),
@@ -544,29 +656,29 @@ fn push_transcript_md(md: &mut String, name: &str, utterances: &[Utterance]) {
     }
 }
 
-pub fn export_candidate_markdown(cand: &Candidate) -> String {
-    let avg = (cand.scores.tech_base.score
-        + cand.scores.ai_leverage.score
-        + cand.scores.coachable.score
-        + cand.scores.grit.score
-        + cand.scores.fde_pm.score)
-        / 5.0;
-
+pub fn export_candidate_markdown(cand: &Candidate, rubric: &Rubric) -> String {
+    let dims = rubric.dims();
     let mut md = format!(
-        "# 面试纪要：{}\n\n- **当前轮次**：{}\n- **场次**：{}\n- **初步评级**：{}（{}）\n- **当前定性**：{}（五维均分 {:.1}）\n\n## 五维评分\n- 专业底子：{:.1}（{}）\n- AI 提效：{:.1}（{}）\n- 可塑性：{:.1}（{}）\n- 抗压吃苦：{:.1}（{}）\n- FDE 潜质：{:.1}（{}）\n\n## 完整逐字稿\n",
+        "# 面试纪要：{}\n\n- **当前轮次**：{}\n- **场次**：{}\n- **初步评级**：{}（{}）\n- **当前定性**：{}（加权均分 {}）\n\n## 维度评分\n",
         cand.name,
         round_label(&cand.current_round),
         cand.slot,
         cand.tier,
         cand.role_tag,
         cand.verdict,
-        avg,
-        cand.scores.tech_base.score, cand.scores.tech_base.note,
-        cand.scores.ai_leverage.score, cand.scores.ai_leverage.note,
-        cand.scores.coachable.score, cand.scores.coachable.note,
-        cand.scores.grit.score, cand.scores.grit.note,
-        cand.scores.fde_pm.score, cand.scores.fde_pm.note,
+        score_text(weighted_avg(&cand.scores, &dims)),
     );
+    for d in &dims {
+        let s = dim_score(&cand.scores, d);
+        md.push_str(&format!(
+            "- {}（权重 {}）：{}（{}）\n",
+            d.name,
+            d.weight,
+            score_text(Some(s.score as f64)),
+            s.note
+        ));
+    }
+    md.push_str("\n## 完整逐字稿\n");
 
     push_transcript_md(&mut md, &cand.name, &cand.utterances);
     for r in &cand.rounds {
@@ -624,7 +736,7 @@ pub fn create_candidate(
         summary: "手动新建候选人，尚未上传简历。".to_string(),
         verdict: "待面试".to_string(),
         focus_points: vec!["核查核心项目真实职责".to_string(), "考察 AI 工具使用深度".to_string()],
-        scores: FiveScores::default(),
+        scores: default_scores(),
         next_questions: vec![SuggestedQuestion {
             category: "开场抽检".to_string(),
             question: "先简单介绍一下你最近一年做得最有成就感的一个项目，以及你在里面负责的核心部分。".to_string(),
@@ -671,31 +783,30 @@ pub fn read_jd_file(file_path: &str) -> Result<String, String> {
 
 /// 导出全部候选人横向对比汇总 Markdown
 pub fn export_leaderboard_markdown(candidates: &[Candidate], rubric: &Rubric) -> String {
+    let dims = rubric.dims();
+    let cell = |s: &str| s.replace(['\n', '|'], " ");
+    let names: String = dims.iter().map(|d| format!(" {} |", cell(&d.name))).collect();
     let mut md = format!(
-        "# 候选人横向对比总榜\n\n- **目标岗位**：{}\n- **导出时间**：{}\n- **候选人数**：{}\n\n| 候选人 | 初评 | 专业 | AI | 可塑 | 抗压 | FDE | 均分 | 当前定性 | 一句话进度 |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+        "# 候选人横向对比总榜\n\n- **目标岗位**：{}\n- **导出时间**：{}\n- **候选人数**：{}\n- **评分权重**：{}\n\n| 候选人 | 初评 |{} 加权均分 | 当前定性 | 一句话进度 |\n| --- | --- |{} --- | --- | --- |\n",
         rubric.role_title,
         Local::now().format("%Y-%m-%d %H:%M"),
-        candidates.len()
+        candidates.len(),
+        dims.iter().map(|d| format!("{} {}", d.name, d.weight)).collect::<Vec<_>>().join("、"),
+        names,
+        " --- |".repeat(dims.len()),
     );
     for c in candidates {
-        let s = &c.scores;
-        let avg = (s.tech_base.score
-            + s.ai_leverage.score
-            + s.coachable.score
-            + s.grit.score
-            + s.fde_pm.score)
-            / 5.0;
-        let note = c.progress_summary.replace(['\n', '|'], " ");
+        let scores: String = dims
+            .iter()
+            .map(|d| format!(" {} |", score_text(Some(dim_score(&c.scores, d).score as f64))))
+            .collect();
+        let note = cell(&c.progress_summary);
         md.push_str(&format!(
-            "| {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | **{:.1}** | {} | {} |\n",
+            "| {} | {} |{} **{}** | {} | {} |\n",
             c.name,
             c.tier,
-            s.tech_base.score,
-            s.ai_leverage.score,
-            s.coachable.score,
-            s.grit.score,
-            s.fde_pm.score,
-            avg,
+            scores,
+            score_text(weighted_avg(&c.scores, &dims)),
             c.verdict,
             if note.is_empty() { "—" } else { &note }
         ));
@@ -826,7 +937,7 @@ pub fn create_candidate_in_position(
             "核查核心项目真实职责".to_string(),
             "考察 AI 工具使用深度".to_string(),
         ],
-        scores: FiveScores::default(),
+        scores: default_scores(),
         next_questions: vec![SuggestedQuestion {
             category: "开场抽检".to_string(),
             question: "先简单介绍一下你最近一年做得最有成就感的一个项目，以及你在里面负责的核心部分。".to_string(),
@@ -905,7 +1016,7 @@ pub fn import_resume_pdf_to_position(
             "核查简历核心项目真实职责".to_string(),
             "考察 AI 工具使用深度".to_string(),
         ],
-        scores: FiveScores::default(),
+        scores: default_scores(),
         next_questions: vec![SuggestedQuestion {
             category: "开场抽检".to_string(),
             question: "挑一个你简历里最有成就感的项目，讲讲你在里面亲手解决的最难的一个问题。".to_string(),
@@ -1123,6 +1234,7 @@ mod tests {
             conclusion: "pass".to_string(),
             verdict: "重点推进".to_string(),
             scores: c.scores.clone(),
+            dimensions: vec![],
             initial_scores: None,
             score_source: String::new(),
             score_trail: None,
@@ -1143,10 +1255,72 @@ mod tests {
         }];
         c.current_round = "second".to_string();
         c.utterances.clear();
-        let md = export_candidate_markdown(&c);
+        let md = export_candidate_markdown(&c, &Rubric::default());
         assert!(md.contains("**当前轮次**：二面"));
         assert!(md.contains("## 初面记录"));
         assert!(md.contains("说法前后不一（面试官已澄清）"));
         assert!(md.contains("两次银行客户现场"));
+    }
+
+    fn scores(items: &[(&str, f32)]) -> Scores {
+        items
+            .iter()
+            .map(|(k, s)| (k.to_string(), DimensionScore { score: *s, note: String::new() }))
+            .collect()
+    }
+
+    #[test]
+    fn old_rubric_and_scores_load_as_default_dimensions() {
+        let r: Rubric = serde_json::from_str(r#"{"role_title":"销售"}"#).unwrap();
+        assert_eq!(r.dims(), default_dimensions());
+        let s: Scores = serde_json::from_str(
+            r#"{"tech_base":{"score":8,"note":"a"},"ai_leverage":{"score":0,"note":"待考察"},"coachable":{"score":8,"note":""},"grit":{"score":8,"note":""},"fde_pm":{"score":8,"note":""}}"#,
+        )
+        .unwrap();
+        assert_eq!(weighted_avg(&s, &r.dims()), Some(8.0));
+    }
+
+    #[test]
+    fn weighted_avg_skips_unrated_removed_and_zero_weight_dimensions() {
+        let mut dims = default_dimensions();
+        dims.truncate(3);
+        dims[0].weight = 60.0;
+        dims[1].weight = 0.0;
+        // grit 不在岗位维度里，ai_leverage 权重为 0，都不影响均分
+        let s = scores(&[("tech_base", 9.0), ("ai_leverage", 1.0), ("coachable", 5.0), ("grit", 1.0)]);
+        assert_eq!(weighted_avg(&s, &dims), Some(8.0));
+        assert_eq!(weighted_avg(&scores(&[("ai_leverage", 9.0)]), &dims), None);
+    }
+
+    #[test]
+    fn build_dimensions_normalizes_weights_and_names() {
+        let dims = build_dimensions(vec![
+            ("客户沟通".to_string(), Some(0.6), "能讲清案例".to_string()),
+            ("抗压吃苦".to_string(), Some(0.4), String::new()),
+            ("客户沟通".to_string(), Some(0.9), String::new()),
+            (" ".to_string(), None, String::new()),
+        ]);
+        assert_eq!(dims.len(), 2);
+        assert_eq!((dims[0].weight, dims[1].weight), (60.0, 40.0));
+        assert_eq!(dims[1].key, "grit");
+        assert!(dims[0].key.starts_with("dim_"));
+        let even = build_dimensions(vec![("甲".into(), None, String::new()), ("乙".into(), None, String::new())]);
+        assert_eq!(even[0].weight, 50.0);
+        assert!(build_dimensions(vec![]).is_empty());
+    }
+
+    #[test]
+    fn markdown_exports_follow_position_dimensions() {
+        let mut rubric = Rubric::default();
+        rubric.dimensions.retain(|d| d.key != "ai_leverage");
+        let mut c = demo_candidates()[0].clone();
+        c.scores = scores(&[("tech_base", 8.0), ("coachable", 8.0), ("grit", 8.0), ("ai_leverage", 2.0)]);
+        let md = export_candidate_markdown(&c, &rubric);
+        assert!(md.contains("加权均分 8.0"));
+        assert!(md.contains("FDE 潜质（权重 20）：待评"));
+        assert!(!md.contains("AI 提效（"));
+        let board = export_leaderboard_markdown(&[c], &rubric);
+        assert!(board.contains("| 候选人 | 初评 | 专业底子 | 可塑性 | 抗压吃苦 | FDE 潜质 | 加权均分 |"));
+        assert!(board.contains("| 8.0 | 8.0 | 8.0 | 待评 | **8.0** |"));
     }
 }

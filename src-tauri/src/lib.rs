@@ -204,8 +204,8 @@ fn cmd_read_jd_file(file_path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn cmd_export_markdown(candidate: Candidate) -> String {
-    domain::export_candidate_markdown(&candidate)
+fn cmd_export_markdown(candidate: Candidate, rubric: Rubric) -> String {
+    domain::export_candidate_markdown(&candidate, &rubric)
 }
 
 #[tauri::command]
@@ -330,6 +330,7 @@ async fn cmd_jj_jd_parse(
 
     let mut veto_rules = Vec::new();
     let mut comp_names = Vec::new();
+    let mut comp_dims = Vec::new();
     if let Some(arr) = prof["competencies"].as_array() {
         for c in arr {
             let name = c["name"].as_str().unwrap_or("").trim();
@@ -340,6 +341,8 @@ async fn cmd_jj_jd_parse(
                 veto_rules.push(name.to_string());
             } else {
                 comp_names.push(name.to_string());
+                let criteria = c["description"].as_str().unwrap_or("").to_string();
+                comp_dims.push((name.to_string(), c["weight"].as_f64(), criteria));
             }
         }
     }
@@ -360,6 +363,10 @@ async fn cmd_jj_jd_parse(
     };
     if !summary.is_empty() {
         def.core_goal = summary;
+    }
+    let dims = domain::build_dimensions(comp_dims);
+    if !dims.is_empty() {
+        def.dimensions = dims;
     }
     if !comp_names.is_empty() {
         def.key_traits = format!("核心胜任力：{}", comp_names.join("、"));

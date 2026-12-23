@@ -56,11 +56,21 @@ import { version as APP_VERSION } from "../package.json";
 import { listAudioInputDevices, PcmRecorder, recordVoiceprintSample } from "./audio";
 import DoubtBar from "./components/DoubtBar.vue";
 import RoundResult from "./components/RoundResult.vue";
+import DimensionEditor from "./components/DimensionEditor.vue";
+import {
+  defaultDimensions,
+  dimScore,
+  dimsOf,
+  isRated,
+  keepDimensionKeys,
+  newDimension,
+  normalizeDimensions,
+  weightedAvg,
+  weightShare,
+} from "./dimensions";
 import RoundStepper from "./components/RoundStepper.vue";
 import {
-  avgFiveNum,
   currentRound,
-  DIMENSIONS,
   finishRound,
   hasRecord,
   mergeSignals,
@@ -88,6 +98,7 @@ import type {
   ModelList,
   ModelOption,
   Position,
+  ScoreDimension,
   RadarSignal,
   RoundConclusion,
   RoundKey,
@@ -217,6 +228,7 @@ const positions = ref<Position[]>([]);
 const selectedPosId = ref<string>("");
 const selectedId = ref<string>("");
 const rubricQuestionsText = ref("");
+const dimsDraft = ref<ScoreDimension[]>(defaultDimensions());
 const config = ref<AppConfig | null>(null);
 const cliTools = ref<CliToolStatus[]>([]);
 const newNoteText = ref("");
@@ -234,6 +246,7 @@ const currentPos = computed(
 
 const candidates = computed(() => currentPos.value?.candidates ?? []);
 const rubric = computed(() => currentPos.value?.rubric ?? null);
+const dims = computed(() => dimsOf(rubric.value));
 
 function filteredForPos(pos: Position): Candidate[] {
   const q = searchQuery.value.trim().toLowerCase();
@@ -279,7 +292,7 @@ function showLiveRound(tab: "live" | "result" = "live") {
   cockpitTab.value = tab;
 }
 
-const cells = computed(() => (currentCand.value ? roundCells(currentCand.value, listeningHere.value) : []));
+const cells = computed(() => (currentCand.value ? roundCells(currentCand.value, listeningHere.value, dims.value) : []));
 
 /** 结果选项卡展示的记录：查看历史轮次时取归档，否则取当前轮次 */
 const resultView = computed(() => {
@@ -287,10 +300,18 @@ const resultView = computed(() => {
   if (!c) return null;
   const archived = viewRound.value ? c.rounds?.find((x) => x.key === viewRound.value) : undefined;
   return archived
-    ? { record: archived, key: archived.key, conclusion: archived.conclusion, endedAt: archived.ended_at, archived: true }
+    ? {
+        record: archived,
+        key: archived.key,
+        dimensions: archived.dimensions?.length ? archived.dimensions : dims.value,
+        conclusion: archived.conclusion,
+        endedAt: archived.ended_at,
+        archived: true,
+      }
     : {
         record: c,
         key: currentRound(c),
+        dimensions: dims.value,
         conclusion: (c.round_conclusion ?? "") as RoundConclusion,
         endedAt: c.round_ended_at ?? "",
         archived: false,
@@ -353,7 +374,7 @@ async function endCurrentRound() {
 async function goToRound(key: RoundKey) {
   const c = currentCand.value;
   if (!c || roundLocked(c)) return;
-  startRound(c, key);
+  startRound(c, key, dims.value);
   if (reconstructBackup.value?.candId === c.id) reconstructBackup.value = null;
   showLiveRound();
   await persistAllPositions();
@@ -424,6 +445,7 @@ function vetoChecksFor(pos: Position, cand: Candidate) {
 }
 
 function syncPosFormTexts(pos: Position) {
+  dimsDraft.value = dimsOf(pos.rubric).map((d) => ({ ...d }));
   rubricQuestionsText.value = pos.rubric.custom_questions.join("\n");
   vetoRulesText.value = (pos.veto_rules ?? []).join("\n");
   antiFraudText.value = (pos.anti_fraud_buzzwords ?? []).join("、");
@@ -711,18 +733,18 @@ function showToast(msg: string, ms = 3400) {
 }
 
 function formatDimScore(score: number): string {
-  return score > 0.05 ? score.toFixed(1) : "待评";
+  return isRated(score) ? score.toFixed(1) : "待评";
 }
 
 function avgScore(c: Candidate): string {
-  const v = avgFiveNum(c.scores);
+  const v = weightedAvg(c.scores, dims.value);
   return v === null ? "待评" : v.toFixed(1);
 }
 
 function scoreDeltaInfo(c: Candidate): { from: string; to: string; diff: number; label: string } | null {
   if (!c.initial_scores || c.score_source === "简历初评" || c.score_source?.startsWith("沿用")) return null;
-  const from = avgFiveNum(c.initial_scores);
-  const to = avgFiveNum(c.scores);
+  const from = weightedAvg(c.initial_scores, dims.value);
+  const to = weightedAvg(c.scores, dims.value);
   if (from === null || to === null) return null;
   const diff = Number((to - from).toFixed(1));
   const sign = diff > 0 ? "+" : "";
@@ -1070,12 +1092,12 @@ async function runLiveAnalysis(silent = false, target?: Candidate) {
       isSession ? elapsedSec.value : 0
     );
     // 若尚未记录简历初评基准分，且之前已有评分，先保留一份基准以便对照涨跌
-    if (!c.initial_scores && avgFiveNum(c.scores) !== null) {
+    if (!c.initial_scores && weightedAvg(c.scores, dimsOf(pos.rubric)) !== null) {
       c.initial_scores = JSON.parse(JSON.stringify(c.scores));
     }
     c.progress_summary = res.progress_summary || c.progress_summary;
     c.verdict = res.verdict || c.verdict;
-    c.scores = res.scores;
+    c.scores = { ...c.scores, ...res.scores };
     c.score_source = `实时分析 · ${res.engine}`;
     if (res.next_questions.length) {
       // 防跳题：自动刷新且开启锁定时，保留当前未问完的主问题，新题进入备选队列
@@ -1131,15 +1153,9 @@ async function parseCandidateInPosition(pos: Position, cand: Candidate, silent =
     }
     if (meta.scores) {
       const s = meta.scores;
-      const hasAny =
-        s.tech_base.score > 0.05 ||
-        s.ai_leverage.score > 0.05 ||
-        s.coachable.score > 0.05 ||
-        s.grit.score > 0.05 ||
-        s.fde_pm.score > 0.05;
-      if (hasAny) {
-        cand.scores = s;
-        cand.initial_scores = JSON.parse(JSON.stringify(s));
+      if (Object.values(s).some((d) => isRated(d.score))) {
+        cand.scores = { ...cand.scores, ...s };
+        cand.initial_scores = JSON.parse(JSON.stringify(cand.scores));
         cand.score_source = "简历初评";
       }
     }
@@ -1544,8 +1560,41 @@ async function handleResetConfig() {
   showToast("已恢复默认配置");
 }
 
+/** 改名的维度如果已有评分，由用户决定沿用还是重新评；返回要保存的维度，校验不通过返回 null */
+async function confirmDimensions(pos: Position): Promise<ScoreDimension[] | null> {
+  const next = dimsDraft.value.map((d) => ({ ...d, name: d.name.trim(), criteria: d.criteria.trim() }));
+  if (next.some((d) => !d.name)) {
+    showToast("有评分维度没有填写名称，请补充或删除");
+    return null;
+  }
+  if (new Set(next.map((d) => d.name)).size !== next.length) {
+    showToast("评分维度名称不能重复");
+    return null;
+  }
+  if (!next.some((d) => d.weight > 0)) {
+    showToast("至少要有一个维度的权重大于 0");
+    return null;
+  }
+  const prev = dimsOf(pos.rubric);
+  for (const d of next) {
+    const old = prev.find((o) => o.key === d.key);
+    if (!old || old.name === d.name) continue;
+    if (!pos.candidates.some((c) => isRated(dimScore(c.scores, d.key).score))) continue;
+    const keep = await confirmDanger(
+      `「${old.name}」改为「${d.name}」：已有评分要沿用到新名称吗？\n只是换个叫法选「确定」；考察内容变了选「取消」，该维度会重新待评。`
+    );
+    if (!keep) d.key = newDimension().key;
+  }
+  return next;
+}
+
 async function handleSaveRubric() {
-  if (!currentPos.value) return;
+  const pos = currentPos.value;
+  if (!pos) return;
+  const nextDims = await confirmDimensions(pos);
+  if (!nextDims || currentPos.value?.id !== pos.id) return;
+  pos.rubric.dimensions = nextDims;
+  dimsDraft.value = nextDims.map((d) => ({ ...d }));
   currentPos.value.rubric.custom_questions = rubricQuestionsText.value
     .split("\n")
     .map((s) => s.trim())
@@ -1602,6 +1651,7 @@ function normalizeRubric(raw: unknown): Rubric | null {
     pragmatic_bar: text(r.pragmatic_bar),
     custom_questions: r.custom_questions.map(text).filter(Boolean),
     extra_notes: text(r.extra_notes),
+    dimensions: normalizeDimensions(r.dimensions),
   };
 }
 
@@ -1613,7 +1663,7 @@ async function handlePickJdFile() {
     if (res.path.toLowerCase().endsWith(".json") && pos) {
       const parsed = normalizeRubric(JSON.parse(res.text));
       if (parsed) {
-        pos.rubric = parsed;
+        pos.rubric = keepDimensionKeys(parsed, pos.rubric);
         pos.title = parsed.role_title;
         if (currentPos.value?.id === pos.id) syncPosFormTexts(pos);
         await persistAllPositions();
@@ -1641,7 +1691,7 @@ async function handleParseJd() {
     if (config.value.jj_enabled && config.value.jj_api_key && jdPasteText.value.trim()) {
       try {
         const res = await jjJdParse(config.value, pos.title, jdPasteText.value);
-        pos.rubric = res.rubric;
+        pos.rubric = keepDimensionKeys(res.rubric, pos.rubric);
         pos.title = res.rubric.role_title;
         pos.veto_rules = res.veto_rules;
         pos.jj_profile_json = res.jj_profile_json;
@@ -1654,7 +1704,7 @@ async function handleParseJd() {
       }
     }
     const parsed = await parseJdToRubric(config.value, jdPasteText.value, jdPdfPath.value);
-    pos.rubric = parsed;
+    pos.rubric = keepDimensionKeys(parsed, pos.rubric);
     pos.title = parsed.role_title;
     if (currentPos.value?.id === pos.id) syncPosFormTexts(pos);
     await persistAllPositions();
@@ -1713,6 +1763,10 @@ async function clearCurrentUtterances() {
   currentCand.value.progress_summary = "";
   await persistAllPositions();
   showToast("已清空当前候选人的对话记录");
+}
+
+function setDimScore(c: Candidate, key: string, value: string) {
+  c.scores[key] = { ...dimScore(c.scores, key), score: Number(value) };
 }
 
 async function persistScoreEdit() {
@@ -2112,7 +2166,7 @@ onMounted(async () => {
           showToast(`第 ${p.chunk_index} 段原声复核完成：${summaryParts.join(" · ")}`);
         }
 
-        // 3. 若有纠错或补录落地，立即回灌触发一次实时分析（更新追问与五维分）
+        // 3. 若有纠错或补录落地，立即回灌触发一次实时分析（更新追问与各维度评分）
         if (
           (patchedCount > 0 || backfilledCount > 0) &&
           target === owner &&
@@ -2281,7 +2335,7 @@ onBeforeUnmount(() => {
               <span class="rf-tree-flow">
                 <span class="rf-pips">
                   <i
-                    v-for="cell in roundCells(c, listening && sessionCandId === c.id)"
+                    v-for="cell in roundCells(c, listening && sessionCandId === c.id, dimsOf(pos.rubric))"
                     :key="cell.key"
                     :class="[cell.state, cell.conclusion]"
                     :title="`${cell.label}：${cell.text}`"
@@ -2437,6 +2491,7 @@ onBeforeUnmount(() => {
           v-if="cockpitTab === 'result' && resultView"
           :record="resultView.record"
           :round-key="resultView.key"
+          :dimensions="resultView.dimensions"
           :conclusion="resultView.conclusion"
           :ended-at="resultView.endedAt"
           :candidate-name="currentCand.name"
@@ -2742,10 +2797,20 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="metric-list num">
-              <div v-for="d in DIMENSIONS" :key="d.key" class="metric-row">
-                <div class="metric-top"><span>{{ d.label }}</span><b :class="{ unrated: currentCand.scores[d.key].score <= 0.05 }">{{ formatDimScore(currentCand.scores[d.key].score) }}</b></div>
-                <input v-model.number="currentCand.scores[d.key].score" class="score-slider" type="range" min="0" max="10" step="0.5" @change="persistScoreEdit" />
-                <div v-if="currentCand.scores[d.key].note && currentCand.scores[d.key].note !== '待考察'" class="dim-note">{{ currentCand.scores[d.key].note }}</div>
+              <div v-for="d in dims" :key="d.key" class="metric-row">
+                <div class="metric-top"><span>{{ d.name }} <small class="dim-weight-tag" title="占均分的权重">{{ weightShare(d, dims) }}</small></span><b :class="{ unrated: !isRated(dimScore(currentCand.scores, d.key).score) }">{{ formatDimScore(dimScore(currentCand.scores, d.key).score) }}</b></div>
+                <input
+                  :value="dimScore(currentCand.scores, d.key).score"
+                  class="score-slider"
+                  type="range"
+                  min="0"
+                  max="10"
+                  step="0.5"
+                  :aria-label="d.name"
+                  @input="setDimScore(currentCand, d.key, ($event.target as HTMLInputElement).value)"
+                  @change="persistScoreEdit"
+                />
+                <div v-if="dimScore(currentCand.scores, d.key).note && dimScore(currentCand.scores, d.key).note !== '待考察'" class="dim-note">{{ dimScore(currentCand.scores, d.key).note }}</div>
               </div>
             </div>
           </aside>
@@ -2780,22 +2845,18 @@ onBeforeUnmount(() => {
         <div class="table-box">
           <table class="num">
             <thead>
-              <tr><th>候选人</th><th>初评</th><th>专业</th><th>AI</th><th>可塑</th><th>抗压</th><th>FDE</th><th>均分</th><th>面试进度</th><th>存疑</th><th>定性</th></tr>
+              <tr><th>候选人</th><th>初评</th><th v-for="d in dims" :key="d.key" :title="`权重 ${weightShare(d, dims)}`">{{ d.name }}</th><th>加权均分</th><th>面试进度</th><th>存疑</th><th>定性</th></tr>
             </thead>
             <tbody>
               <tr v-for="c in candidates" :key="c.id" @click="selectedId = c.id; activeTab = 'cockpit'" style="cursor:pointer;">
                 <td><b>{{ c.name }}</b></td>
                 <td>{{ c.tier }}</td>
-                <td>{{ formatDimScore(c.scores.tech_base.score) }}</td>
-                <td>{{ formatDimScore(c.scores.ai_leverage.score) }}</td>
-                <td>{{ formatDimScore(c.scores.coachable.score) }}</td>
-                <td>{{ formatDimScore(c.scores.grit.score) }}</td>
-                <td>{{ formatDimScore(c.scores.fde_pm.score) }}</td>
+                <td v-for="d in dims" :key="d.key">{{ formatDimScore(dimScore(c.scores, d.key).score) }}</td>
                 <td><b>{{ avgScore(c) }}</b></td>
                 <td>
                   <span class="rf-pips">
                     <i
-                      v-for="cell in roundCells(c, listening && sessionCandId === c.id)"
+                      v-for="cell in roundCells(c, listening && sessionCandId === c.id, dims)"
                       :key="cell.key"
                       :class="[cell.state, cell.conclusion]"
                       :title="`${cell.label}：${cell.text}`"
@@ -2885,6 +2946,7 @@ onBeforeUnmount(() => {
             <label class="field"><span>性格与偏好</span><textarea v-model="rubric.key_traits" rows="2"></textarea></label>
             <label class="field"><span>务实标准</span><textarea v-model="rubric.pragmatic_bar" rows="2"></textarea></label>
             <label class="field"><span>贯穿全场的通用母题（每行一条）</span><textarea v-model="rubricQuestionsText" rows="5"></textarea></label>
+            <DimensionEditor v-model="dimsDraft" />
             <div class="grid-2">
               <label class="field">
                 <span>红线一票否决必核项（v2 不计分，每行一条）</span>
@@ -3125,8 +3187,8 @@ onBeforeUnmount(() => {
             <label class="strategy-item">
               <input v-model="config.q_auto_fill_blindspots" type="checkbox" />
               <div>
-                <b>2. 母题覆盖追踪 + 五维盲区自动补盲</b>
-                <p class="muted-xs">自动识别岗位 Rubric 尚未覆盖的必问母题，以及五维中仍处于「待评」的空白维度，优先补齐区分度。</p>
+                <b>2. 母题覆盖追踪 + 评分盲区自动补盲</b>
+                <p class="muted-xs">自动识别岗位 Rubric 尚未覆盖的必问母题，以及岗位评分维度中仍处于「待评」的空白项，优先补齐区分度。</p>
               </div>
             </label>
             <label class="strategy-item">
@@ -3828,6 +3890,7 @@ onBeforeUnmount(() => {
 .metric-list { display: flex; flex-direction: column; gap: 10px; }
 .metric-top { display: flex; justify-content: space-between; font-size: 12.5px; margin-bottom: 4px; color: var(--text-2); }
 .metric-top b { color: var(--text-1); }
+.dim-weight-tag { color: var(--text-3); font-size: 11px; }
 .bar { height: 4px; border-radius: 99px; background: var(--border); overflow: hidden; }
 .bar i { display: block; height: 100%; background: var(--text-1); border-radius: 99px; }
 
@@ -3838,7 +3901,8 @@ onBeforeUnmount(() => {
   background: var(--brand-soft); color: var(--brand); border: 1px solid var(--border);
   border-radius: 10px; padding: 10px 14px; font-size: 12.5px; margin-bottom: 14px; overflow-wrap: anywhere;
 }
-.table-box { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.table-box { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; overflow-x: auto; }
+th { white-space: nowrap; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); }
 th { color: var(--text-3); font-size: 12px; }

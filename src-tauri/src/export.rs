@@ -1,7 +1,7 @@
 use crate::cli_detect::find_binary;
 use crate::domain::{
-    conclusion_label, export_candidate_markdown, export_leaderboard_markdown, round_label, Candidate,
-    FiveScores, Position, RadarSignal, Rubric, Utterance,
+    conclusion_label, dim_score, export_candidate_markdown, export_leaderboard_markdown, round_label,
+    score_text, weighted_avg, Candidate, InterviewRound, Position, RadarSignal, Rubric, ScoreDimension, Utterance,
 };
 use chrono::Local;
 use std::fs::{self, File};
@@ -40,23 +40,21 @@ enum CellVal {
     Num(f64),
 }
 
-fn avg_score(c: &Candidate) -> f64 {
-    avg_five(&c.scores)
+/// 表格里的分数：未评写「待评」，避免被当成 0 分参与统计
+fn score_cell(score: Option<f64>) -> CellVal {
+    match score {
+        Some(s) if s > 0.05 => CellVal::Num(s),
+        _ => CellVal::Text(score_text(None)),
+    }
 }
 
-fn avg_five(s: &FiveScores) -> f64 {
-    let vals = [
-        s.tech_base.score,
-        s.ai_leverage.score,
-        s.coachable.score,
-        s.grit.score,
-        s.fde_pm.score,
-    ];
-    let rated: Vec<f64> = vals.into_iter().filter(|&v| v > 0.05).map(|v| v as f64).collect();
-    if rated.is_empty() {
-        return 0.0;
+/// 归档轮次用当时的维度快照，没有快照时用岗位当前维度
+fn round_dims(r: &InterviewRound, rubric: &Rubric) -> Vec<ScoreDimension> {
+    if r.dimensions.is_empty() {
+        rubric.dims()
+    } else {
+        r.dimensions.clone()
     }
-    rated.iter().sum::<f64>() / rated.len() as f64
 }
 
 fn xml_escape(s: &str) -> String {
@@ -123,7 +121,8 @@ fn transcript_block(name: &str, utterances: &[Utterance]) -> DocBlock {
 }
 
 fn build_candidate_doc(cand: &Candidate, rubric: &Rubric) -> DocModel {
-    let avg = avg_score(cand);
+    let dims = rubric.dims();
+    let avg = score_text(weighted_avg(&cand.scores, &dims));
     let mut blocks = vec![
         DocBlock::Heading("一、基本信息与结论".to_string()),
         DocBlock::Table {
@@ -134,20 +133,20 @@ fn build_candidate_doc(cand: &Candidate, rubric: &Rubric) -> DocModel {
                 vec!["当前轮次".to_string(), round_label(&cand.current_round).to_string()],
                 vec!["面试场次".to_string(), cand.slot.clone()],
                 vec!["简历初评".to_string(), format!("{} · {}", cand.tier, cand.role_tag)],
-                vec!["当前定性".to_string(), format!("{}（五维均分 {:.1} / 10）", cand.verdict, avg)],
+                vec!["当前定性".to_string(), format!("{}（加权均分 {}，满分 10）", cand.verdict, avg)],
                 vec!["简历摘要".to_string(), cand.summary.clone()],
             ],
         },
-        DocBlock::Heading("二、五维评分详情".to_string()),
+        DocBlock::Heading("二、维度评分详情".to_string()),
         DocBlock::Table {
-            headers: vec!["维度".to_string(), "得分 (满分10)".to_string(), "评价依据".to_string()],
-            rows: vec![
-                vec!["专业底子".to_string(), format!("{:.1}", cand.scores.tech_base.score), cand.scores.tech_base.note.clone()],
-                vec!["AI 提效".to_string(), format!("{:.1}", cand.scores.ai_leverage.score), cand.scores.ai_leverage.note.clone()],
-                vec!["可塑性".to_string(), format!("{:.1}", cand.scores.coachable.score), cand.scores.coachable.note.clone()],
-                vec!["抗压吃苦".to_string(), format!("{:.1}", cand.scores.grit.score), cand.scores.grit.note.clone()],
-                vec!["FDE 潜质".to_string(), format!("{:.1}", cand.scores.fde_pm.score), cand.scores.fde_pm.note.clone()],
-            ],
+            headers: vec!["维度".to_string(), "权重".to_string(), "得分 (满分10)".to_string(), "评价依据".to_string()],
+            rows: dims
+                .iter()
+                .map(|d| {
+                    let s = dim_score(&cand.scores, d);
+                    vec![d.name.clone(), d.weight.to_string(), score_text(Some(s.score as f64)), s.note]
+                })
+                .collect(),
         },
     ];
 
@@ -202,7 +201,7 @@ fn build_candidate_doc(cand: &Candidate, rubric: &Rubric) -> DocModel {
         blocks.push(DocBlock::Heading(format!("附：{}记录", round_label(&r.key))));
         blocks.push(DocBlock::Bullets(vec![
             format!("结论：{}（{}）", conclusion_label(&r.conclusion), r.verdict),
-            format!("五维均分：{:.1}", avg_five(&r.scores)),
+            format!("加权均分：{}", score_text(weighted_avg(&r.scores, &round_dims(r, rubric)))),
             format!("结束时间：{}", r.ended_at),
             format!("小结：{}", r.progress_summary),
         ]));
@@ -227,6 +226,7 @@ fn build_candidate_doc(cand: &Candidate, rubric: &Rubric) -> DocModel {
 }
 
 fn build_position_doc(pos: &Position) -> DocModel {
+    let dims = pos.rubric.dims();
     let mut blocks = vec![
         DocBlock::Heading("一、岗位招聘标准（Rubric）".to_string()),
         DocBlock::Bullets(vec![
@@ -234,35 +234,28 @@ fn build_position_doc(pos: &Position) -> DocModel {
             format!("培养定位：{}", pos.rubric.core_goal),
             format!("性格偏好：{}", pos.rubric.key_traits),
             format!("务实标准：{}", pos.rubric.pragmatic_bar),
+            format!(
+                "评分权重：{}",
+                dims.iter().map(|d| format!("{} {}", d.name, d.weight)).collect::<Vec<_>>().join("、")
+            ),
         ]),
         DocBlock::Heading(format!("二、候选人横向对比总榜（共 {} 人）", pos.candidates.len())),
         DocBlock::Table {
-            headers: vec![
-                "候选人".to_string(),
-                "初评".to_string(),
-                "专业".to_string(),
-                "AI".to_string(),
-                "可塑".to_string(),
-                "抗压".to_string(),
-                "FDE".to_string(),
-                "均分".to_string(),
-                "当前定性".to_string(),
-            ],
+            headers: ["候选人", "初评"]
+                .into_iter()
+                .chain(dims.iter().map(|d| d.name.as_str()))
+                .chain(["加权均分", "当前定性"])
+                .map(str::to_string)
+                .collect(),
             rows: pos
                 .candidates
                 .iter()
                 .map(|c| {
-                    vec![
-                        c.name.clone(),
-                        c.tier.clone(),
-                        format!("{:.1}", c.scores.tech_base.score),
-                        format!("{:.1}", c.scores.ai_leverage.score),
-                        format!("{:.1}", c.scores.coachable.score),
-                        format!("{:.1}", c.scores.grit.score),
-                        format!("{:.1}", c.scores.fde_pm.score),
-                        format!("{:.1}", avg_score(c)),
-                        c.verdict.clone(),
-                    ]
+                    let mut row = vec![c.name.clone(), c.tier.clone()];
+                    row.extend(dims.iter().map(|d| score_text(Some(dim_score(&c.scores, d).score as f64))));
+                    row.push(score_text(weighted_avg(&c.scores, &dims)));
+                    row.push(c.verdict.clone());
+                    row
                 })
                 .collect(),
         },
@@ -271,10 +264,10 @@ fn build_position_doc(pos: &Position) -> DocModel {
 
     for c in &pos.candidates {
         blocks.push(DocBlock::Paragraph(format!(
-            "【{} · {} · 均分 {:.1} · {}】{}",
+            "【{} · {} · 均分 {} · {}】{}",
             c.name,
             c.tier,
-            avg_score(c),
+            score_text(weighted_avg(&c.scores, &dims)),
             c.verdict,
             if !c.progress_summary.is_empty() {
                 &c.progress_summary
@@ -651,7 +644,7 @@ pub fn export_candidate_file(
     let path = Path::new(out_path);
     match format.to_lowercase().as_str() {
         "md" => {
-            let base = export_candidate_markdown(cand);
+            let base = export_candidate_markdown(cand, rubric);
             let content = if cand.final_report.trim().is_empty() {
                 base
             } else {
@@ -679,20 +672,26 @@ pub fn export_candidate_file(
                     cand.utterances.as_slice(),
                 )))
                 .collect();
+            let dims = rubric.dims();
             let sheets = vec![
                 SheetData {
-                    name: "五维评分与结论".to_string(),
+                    name: "维度评分与结论".to_string(),
                     headers: vec!["维度/项目".to_string(), "数值".to_string(), "说明".to_string()],
-                    rows: vec![
+                    rows: [
                         vec![CellVal::Text("候选人".into()), CellVal::Text(cand.name.clone()), CellVal::Text(format!("{} · {}", cand.tier, cand.role_tag))],
                         vec![CellVal::Text("应聘岗位".into()), CellVal::Text(rubric.role_title.clone()), CellVal::Text(cand.slot.clone())],
-                        vec![CellVal::Text("综合均分".into()), CellVal::Num(avg_score(cand)), CellVal::Text(cand.verdict.clone())],
-                        vec![CellVal::Text("专业底子".into()), CellVal::Num(cand.scores.tech_base.score as f64), CellVal::Text(cand.scores.tech_base.note.clone())],
-                        vec![CellVal::Text("AI 提效".into()), CellVal::Num(cand.scores.ai_leverage.score as f64), CellVal::Text(cand.scores.ai_leverage.note.clone())],
-                        vec![CellVal::Text("可塑性".into()), CellVal::Num(cand.scores.coachable.score as f64), CellVal::Text(cand.scores.coachable.note.clone())],
-                        vec![CellVal::Text("抗压吃苦".into()), CellVal::Num(cand.scores.grit.score as f64), CellVal::Text(cand.scores.grit.note.clone())],
-                        vec![CellVal::Text("FDE 潜质".into()), CellVal::Num(cand.scores.fde_pm.score as f64), CellVal::Text(cand.scores.fde_pm.note.clone())],
-                    ],
+                        vec![CellVal::Text("加权均分".into()), score_cell(weighted_avg(&cand.scores, &dims)), CellVal::Text(cand.verdict.clone())],
+                    ]
+                    .into_iter()
+                    .chain(dims.iter().map(|d| {
+                        let s = dim_score(&cand.scores, d);
+                        vec![
+                            CellVal::Text(format!("{}（权重 {}）", d.name, d.weight)),
+                            score_cell(Some(s.score as f64)),
+                            CellVal::Text(s.note),
+                        ]
+                    }))
+                    .collect(),
                 },
                 SheetData {
                     name: "核验与原声校准".to_string(),
@@ -754,6 +753,7 @@ pub fn export_position_file(pos: &Position, format: &str, out_path: &str) -> Res
             write_pdf(&doc, path)
         }
         "xlsx" => {
+            let dims = pos.rubric.dims();
             let mut radar_rows = Vec::new();
             for c in &pos.candidates {
                 for s in &c.signals {
@@ -768,40 +768,30 @@ pub fn export_position_file(pos: &Position, format: &str, out_path: &str) -> Res
             let sheets = vec![
                 SheetData {
                     name: "候选人横向总榜".to_string(),
-                    headers: vec![
-                        "候选人".into(),
-                        "初评".into(),
-                        "场次".into(),
-                        "专业底子".into(),
-                        "AI提效".into(),
-                        "可塑性".into(),
-                        "抗压吃苦".into(),
-                        "FDE潜质".into(),
-                        "综合均分".into(),
-                        "当前定性".into(),
-                        "一句话进度".into(),
-                    ],
+                    headers: ["候选人", "初评", "场次"]
+                        .into_iter()
+                        .chain(dims.iter().map(|d| d.name.as_str()))
+                        .chain(["加权均分", "当前定性", "一句话进度"])
+                        .map(str::to_string)
+                        .collect(),
                     rows: pos
                         .candidates
                         .iter()
                         .map(|c| {
-                            vec![
+                            let mut row = vec![
                                 CellVal::Text(c.name.clone()),
                                 CellVal::Text(c.tier.clone()),
                                 CellVal::Text(c.slot.clone()),
-                                CellVal::Num(c.scores.tech_base.score as f64),
-                                CellVal::Num(c.scores.ai_leverage.score as f64),
-                                CellVal::Num(c.scores.coachable.score as f64),
-                                CellVal::Num(c.scores.grit.score as f64),
-                                CellVal::Num(c.scores.fde_pm.score as f64),
-                                CellVal::Num(avg_score(c)),
-                                CellVal::Text(c.verdict.clone()),
-                                CellVal::Text(if !c.progress_summary.is_empty() {
-                                    c.progress_summary.clone()
-                                } else {
-                                    c.summary.clone()
-                                }),
-                            ]
+                            ];
+                            row.extend(dims.iter().map(|d| score_cell(Some(dim_score(&c.scores, d).score as f64))));
+                            row.push(score_cell(weighted_avg(&c.scores, &dims)));
+                            row.push(CellVal::Text(c.verdict.clone()));
+                            row.push(CellVal::Text(if !c.progress_summary.is_empty() {
+                                c.progress_summary.clone()
+                            } else {
+                                c.summary.clone()
+                            }));
+                            row
                         })
                         .collect(),
                 },
@@ -814,6 +804,15 @@ pub fn export_position_file(pos: &Position, format: &str, out_path: &str) -> Res
                         vec![CellVal::Text("性格偏好".into()), CellVal::Text(pos.rubric.key_traits.clone())],
                         vec![CellVal::Text("务实标准".into()), CellVal::Text(pos.rubric.pragmatic_bar.clone())],
                         vec![CellVal::Text("通用母题".into()), CellVal::Text(pos.rubric.custom_questions.join("\n"))],
+                        vec![
+                            CellVal::Text("评分维度".into()),
+                            CellVal::Text(
+                                dims.iter()
+                                    .map(|d| format!("{}（权重 {}）{}", d.name, d.weight, d.criteria))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            ),
+                        ],
                     ],
                 },
                 SheetData {
