@@ -425,6 +425,7 @@ async fn cmd_jj_resume_match(
                     kind: "warn".to_string(),
                     title: "jj-core 初筛疑点".to_string(),
                     detail: text,
+                    ..Default::default()
                 });
             }
         }
@@ -457,7 +458,7 @@ async fn cmd_jj_interview_assess(
     if !candidate.signals.is_empty() {
         notes.push_str("\n【原声对照复核与核验信号】\n");
         for s in &candidate.signals {
-            notes.push_str(&format!("- [{}] {}: {}\n", s.kind, s.title, s.detail));
+            notes.push_str(&format!("{}\n", s.to_line()));
         }
     }
     if !candidate.veto_checks.is_empty() {

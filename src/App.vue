@@ -54,6 +54,28 @@ import {
 } from "./api";
 import { version as APP_VERSION } from "../package.json";
 import { listAudioInputDevices, PcmRecorder, recordVoiceprintSample } from "./audio";
+import DoubtBar from "./components/DoubtBar.vue";
+import RoundResult from "./components/RoundResult.vue";
+import RoundStepper from "./components/RoundStepper.vue";
+import {
+  avgFiveNum,
+  currentRound,
+  DIMENSIONS,
+  finishRound,
+  hasRecord,
+  mergeSignals,
+  openDoubts,
+  relabelOptions,
+  resolveDoubt,
+  revertRound,
+  ROUND_KEYS,
+  ROUND_LABELS,
+  roundCells,
+  roundIndex,
+  roundTarget,
+  startRound,
+  type RoundCell,
+} from "./rounds";
 import type {
   AppConfig,
   AudioDeviceItem,
@@ -66,6 +88,9 @@ import type {
   ModelList,
   ModelOption,
   Position,
+  RadarSignal,
+  RoundConclusion,
+  RoundKey,
   Rubric,
   UpdateInfo,
   VoiceprintSummary,
@@ -158,7 +183,12 @@ const VOICE_SCRIPTS = [
   "如果项目需要短期去客户现场驻场支持，你这边怎么看？",
 ];
 const testResult = ref("");
-const reportModalOpen = ref(false);
+/** 驾驶舱内的选项卡：面试过程 / 面试结果 */
+const cockpitTab = ref<"live" | "result">("live");
+/** 正在查看的已归档轮次，空表示当前轮次 */
+const viewRound = ref<RoundKey | "">("");
+/** 收听开始时所在的轮次，迟到的转写和原声结果按它归档 */
+let sessionRound: RoundKey = "first";
 const resumeModalOpen = ref(false);
 const editCandModalOpen = ref(false);
 const editCandTargetPosId = ref("");
@@ -232,6 +262,145 @@ function findCandidate(id: string): Candidate | null {
 
 function ownerPosition(candId: string): Position | null {
   return positions.value.find((p) => p.candidates.some((c) => c.id === candId)) ?? null;
+}
+
+/** 切换候选人时：已经面过的直接看结果，没面的进入面试过程 */
+watch(
+  () => currentCand.value?.id,
+  () => {
+    viewRound.value = "";
+    const c = currentCand.value;
+    cockpitTab.value = c && hasRecord(c) && !listeningHere.value ? "result" : "live";
+  }
+);
+
+function showLiveRound(tab: "live" | "result" = "live") {
+  viewRound.value = "";
+  cockpitTab.value = tab;
+}
+
+const cells = computed(() => (currentCand.value ? roundCells(currentCand.value, listeningHere.value) : []));
+
+/** 结果选项卡展示的记录：查看历史轮次时取归档，否则取当前轮次 */
+const resultView = computed(() => {
+  const c = currentCand.value;
+  if (!c) return null;
+  const archived = viewRound.value ? c.rounds?.find((x) => x.key === viewRound.value) : undefined;
+  return archived
+    ? { record: archived, key: archived.key, conclusion: archived.conclusion, endedAt: archived.ended_at, archived: true }
+    : {
+        record: c,
+        key: currentRound(c),
+        conclusion: (c.round_conclusion ?? "") as RoundConclusion,
+        endedAt: c.round_ended_at ?? "",
+        archived: false,
+      };
+});
+
+const nextRoundKey = computed<RoundKey | null>(() => {
+  const c = currentCand.value;
+  return c ? ROUND_KEYS[roundIndex(currentRound(c)) + 1] ?? null : null;
+});
+
+/** 分析、终评等结果还没回来时不能换轮，否则会写进新的一轮 */
+function roundLocked(c: Candidate): boolean {
+  if (listening.value && sessionCandId.value === c.id) {
+    showToast("正在收听，请先停止收听");
+    return true;
+  }
+  if (analyzing.value || generatingReport.value || analyzingAudio.value || recalculatingJj.value || uploadingAudio.value) {
+    showToast("还有分析在进行，完成后再切换轮次");
+    return true;
+  }
+  return false;
+}
+
+async function handleRoundSelect(cell: RoundCell) {
+  const c = currentCand.value;
+  if (!c) return;
+  if (cell.current) {
+    showLiveRound(cell.state === "done" || cell.state === "recorded" ? "result" : "live");
+  } else if (cell.state === "done") {
+    viewRound.value = cell.key;
+    cockpitTab.value = "result";
+  } else if (!hasRecord(c) && !c.rounds?.length) {
+    // 还没开始面试：点哪一轮就从哪一轮开始
+    await relabelRound(cell.key);
+  } else if (!hasRecord(c)) {
+    showToast(`${ROUND_LABELS[currentRound(c)]}还没有内容，可在右侧「本轮是」改成${cell.label}`);
+  } else {
+    await goToRound(cell.key);
+  }
+}
+
+async function relabelRound(key: RoundKey) {
+  const c = currentCand.value;
+  if (!c || key === currentRound(c) || roundLocked(c)) return;
+  c.current_round = key;
+  showLiveRound(cockpitTab.value);
+  await persistAllPositions();
+}
+
+async function endCurrentRound() {
+  const c = currentCand.value;
+  if (!c || roundLocked(c)) return;
+  finishRound(c);
+  showLiveRound("result");
+  await persistAllPositions();
+  showToast(`${ROUND_LABELS[currentRound(c)]}已结束，请在结果里选择本轮结论`);
+}
+
+async function goToRound(key: RoundKey) {
+  const c = currentCand.value;
+  if (!c || roundLocked(c)) return;
+  startRound(c, key);
+  if (reconstructBackup.value?.candId === c.id) reconstructBackup.value = null;
+  showLiveRound();
+  await persistAllPositions();
+  const n = openDoubts(c.signals).length;
+  showToast(`已进入${ROUND_LABELS[key]}${n ? `，带入 ${n} 条待核实的存疑` : ""}`);
+}
+
+async function undoRoundStart() {
+  const c = currentCand.value;
+  if (!c || roundLocked(c)) return;
+  revertRound(c);
+  showLiveRound("result");
+  await persistAllPositions();
+  showToast(`已撤回到${ROUND_LABELS[currentRound(c)]}`);
+}
+
+async function setConclusion(conclusion: RoundConclusion) {
+  const c = currentCand.value;
+  const view = resultView.value;
+  if (!c || !view) return;
+  const archived = view.archived ? c.rounds?.find((x) => x.key === view.key) : undefined;
+  if (archived) archived.conclusion = conclusion;
+  else {
+    c.round_conclusion = conclusion;
+    if (conclusion && !c.round_finished && !listeningHere.value) finishRound(c);
+  }
+  await persistAllPositions();
+}
+
+async function handleResolveDoubt(s: RadarSignal, resolution: "" | "cleared" | "confirmed") {
+  if (!currentCand.value) return;
+  resolveDoubt(currentCand.value, s, resolution);
+  await persistAllPositions();
+}
+
+/** 把存疑变成当前焦点追问 */
+async function askDoubt(s: RadarSignal) {
+  const c = currentCand.value;
+  if (!c) return;
+  const topic = s.title.replace(/^(存疑|矛盾) · /, "");
+  const question = `关于“${/^(风险预警|jj-core)/.test(topic) ? s.detail : topic}”，能具体讲讲当时的情况和你的考虑吗？`;
+  c.next_questions = [
+    { category: "核实存疑", question, why: s.detail || s.title, watch_for: "", kind: "deep_dive", asked: false },
+    ...c.next_questions.filter((q) => q.question !== question),
+  ];
+  focusCollapsed.value = false;
+  await persistAllPositions();
 }
 
 async function persistAllPositions() {
@@ -428,10 +597,6 @@ function scrollTranscriptToBottom() {
 }
 
 function closeTopModal(): boolean {
-  if (reportModalOpen.value) {
-    reportModalOpen.value = false;
-    return true;
-  }
   if (resumeModalOpen.value) {
     resumeModalOpen.value = false;
     return true;
@@ -549,26 +714,13 @@ function formatDimScore(score: number): string {
   return score > 0.05 ? score.toFixed(1) : "待评";
 }
 
-function avgFiveNum(s?: Candidate["scores"] | null): number | null {
-  if (!s) return null;
-  const vals = [
-    s.tech_base.score,
-    s.ai_leverage.score,
-    s.coachable.score,
-    s.grit.score,
-    s.fde_pm.score,
-  ].filter((v) => v > 0.05);
-  if (!vals.length) return null;
-  return vals.reduce((acc, v) => acc + v, 0) / vals.length;
-}
-
 function avgScore(c: Candidate): string {
   const v = avgFiveNum(c.scores);
   return v === null ? "待评" : v.toFixed(1);
 }
 
 function scoreDeltaInfo(c: Candidate): { from: string; to: string; diff: number; label: string } | null {
-  if (!c.initial_scores || c.score_source === "简历初评") return null;
+  if (!c.initial_scores || c.score_source === "简历初评" || c.score_source?.startsWith("沿用")) return null;
   const from = avgFiveNum(c.initial_scores);
   const to = avgFiveNum(c.scores);
   if (from === null || to === null) return null;
@@ -785,6 +937,12 @@ async function clearVoiceprints() {
 async function startListening() {
   const cand = currentCand.value;
   if (!config.value || !cand || startingListen) return;
+  if (cand.round_finished) {
+    const label = ROUND_LABELS[currentRound(cand)];
+    const hint = nextRoundKey.value ? `如果是下一轮面试，请取消后先点「进入${ROUND_LABELS[nextRoundKey.value]}」。` : "";
+    if (!(await confirmDanger(`${label}已经结束，继续收听会把内容追加到${label}。${hint}确定继续吗？`))) return;
+    if (startingListen || listening.value) return;
+  }
   startingListen = true;
   try {
     const micId = config.value.mic_device_id || undefined;
@@ -820,9 +978,14 @@ async function startListening() {
       );
     }
     sessionCandId.value = cand.id;
+    sessionRound = currentRound(cand);
     livePartialText.value = "";
     await asrStart(config.value, cand.id, cand.name, audioMode.value);
     listening.value = true;
+    cand.round_finished = false;
+    // 面试中把空间让给存疑、追问和实时字幕，需要时可再展开
+    cheatCollapsed.value = true;
+    if (currentCand.value?.id === cand.id) showLiveRound();
     asrError.value = "";
     elapsedSec.value = 0;
     lastAnalyzedUttCount = cand.utterances.length;
@@ -897,6 +1060,7 @@ async function runLiveAnalysis(silent = false, target?: Candidate) {
   const pos = c ? ownerPosition(c.id) : null;
   if (!config.value || !c || !pos || analyzing.value) return;
   const isSession = c.id === sessionCandId.value;
+  if (!silent && c.id === currentCand.value?.id) showLiveRound();
   analyzing.value = true;
   try {
     const res = await analyzeLive(
@@ -924,7 +1088,7 @@ async function runLiveAnalysis(silent = false, target?: Candidate) {
       }
     }
     if (res.signals.length) {
-      c.signals = [...res.signals, ...c.signals].slice(0, 16);
+      c.signals = mergeSignals(res.signals, c.signals, 16);
     }
     if (isSession) {
       lastAnalyzedUttCount = c.utterances.length;
@@ -989,7 +1153,7 @@ async function parseCandidateInPosition(pos: Position, cand: Candidate, silent =
         }
         cand.score_source = "jj-core 初筛";
         if (m.signals.length) {
-          cand.signals = [...m.signals, ...cand.signals].slice(0, 16);
+          cand.signals = mergeSignals(m.signals, cand.signals, 16);
         }
         cand.score_trail = {
           from_score: m.score,
@@ -1130,6 +1294,13 @@ async function runJjLiveRecalc() {
   }
 }
 
+/** 终评生成后本轮视为结束，并直接打开结果；仍在收听时不打断 */
+function finishReportedRound(cand: Candidate) {
+  if (listening.value && sessionCandId.value === cand.id) return;
+  if (!cand.round_finished) finishRound(cand);
+  if (currentCand.value?.id === cand.id) showLiveRound("result");
+}
+
 async function runGenerateReport() {
   const pos = currentPos.value;
   const cand = currentCand.value;
@@ -1146,8 +1317,8 @@ async function runGenerateReport() {
         cand.score_source = "jj-core 引擎重算";
         if (res.trail.decision) cand.verdict = res.trail.decision;
         if (res.report_md) cand.final_report = res.report_md;
+        finishReportedRound(cand);
         await persistAllPositions();
-        if (currentCand.value?.id === cand.id) reportModalOpen.value = true;
         showToast(
           `jj-core 引擎重算完成（${res.trail.from_score.toFixed(1)} → ${res.trail.to_score.toFixed(1)}）`
         );
@@ -1158,8 +1329,8 @@ async function runGenerateReport() {
     }
     const report = await generateFinalReport(config.value, cand, pos.rubric);
     cand.final_report = report.report_md;
+    finishReportedRound(cand);
     await persistAllPositions();
-    if (currentCand.value?.id === cand.id) reportModalOpen.value = true;
     showToast([`${cand.name} 的 6 节结构化终评报告已生成`, report.fallback_note].filter(Boolean).join(" · "));
   } catch (e) {
     showToast(`生成终评失败：${String(e)}`);
@@ -1203,8 +1374,9 @@ async function runAudioCalibration() {
       msgs.push(`已重听并重构 ${res.utterances.length} 轮清晰对话`);
     }
     if (res.signals?.length) {
-      cand.signals = [...res.signals, ...cand.signals].slice(0, 24);
-      msgs.push(`新增 ${res.signals.length} 条校准信号`);
+      const before = new Set(cand.signals);
+      cand.signals = mergeSignals(res.signals, cand.signals, 24);
+      msgs.push(`新增 ${cand.signals.filter((x) => !before.has(x)).length} 条校准信号`);
     }
     await persistAllPositions();
     if (currentCand.value?.id === cand.id) scrollTranscriptToBottom();
@@ -1536,7 +1708,8 @@ async function runCheckAgyAuth() {
 async function clearCurrentUtterances() {
   if (!currentCand.value) return;
   currentCand.value.utterances = [];
-  currentCand.value.signals = [];
+  // 前面轮次带过来的存疑不属于本轮对话，保留
+  currentCand.value.signals = currentCand.value.signals.filter((x) => x.from_round);
   currentCand.value.progress_summary = "";
   await persistAllPositions();
   showToast("已清空当前候选人的对话记录");
@@ -1585,7 +1758,7 @@ async function handleUploadAudio() {
     if (saved) {
       cand.last_audio_path = saved;
       await persistAllPositions();
-      showToast(`录音已上传归档，可点击右侧「重听对照复核」进行原声精听`);
+      showToast(`录音已上传归档，可在「面试结果」里点「重听重构对话」进行原声精听`);
     }
   } catch (e) {
     showToast(`上传录音失败：${String(e)}`);
@@ -1637,7 +1810,7 @@ async function handleNativeDrop(paths: string[], x: number, y: number) {
       );
       audioCand.last_audio_path = saved;
       await persistAllPositions();
-      showToast(`已拖入录音并关联至「${audioCand.name}」，可点击「重听对照复核」`);
+      showToast(`已拖入录音并关联至「${audioCand.name}」，可在「面试结果」里点「重听重构对话」`);
     } catch (e) {
       showToast(`拖入录音失败：${String(e)}`);
     } finally {
@@ -1783,9 +1956,8 @@ async function runUpdateInstall() {
   }
 }
 
-async function copyReport() {
-  if (!currentCand.value?.final_report) return;
-  await navigator.clipboard?.writeText(currentCand.value.final_report).catch(() => {});
+async function copyReport(text: string) {
+  await navigator.clipboard?.writeText(text).catch(() => {});
   showToast("终评报告已复制到剪贴板");
 }
 
@@ -1839,7 +2011,7 @@ onMounted(async () => {
       else if (p.source === "fallback") note = "声音过短，默认候选人";
       const nextRole = p.role === "interviewer" ? "interviewer" : "candidate";
       const cleanText = p.text.trim();
-      const list = cand.utterances;
+      const list = roundTarget(cand, sessionRound).utterances;
       const prev = list[list.length - 1];
       // 自动合并同一说话人 8 秒内的连续碎句（总长 <= 180 字），避免实录碎成一屏
       let merged = false;
@@ -1870,7 +2042,7 @@ onMounted(async () => {
       await persistAllPositions().catch(() => {});
       if (cand.id === currentCand.value?.id) scrollTranscriptToBottom();
       // 收到新实录时，若开启自动分析且距上次分析已满间隔（或本场首次），立即触发实时分析
-      if (listening.value && autoAnalyze.value && !analyzing.value && config.value) {
+      if (listening.value && cand.id === sessionCandId.value && autoAnalyze.value && !analyzing.value && config.value) {
         const minGapMs = Math.max(8, config.value.auto_analyze_interval_sec) * 1000;
         if (lastAnalyzeAt.value === 0 || Date.now() - lastAnalyzeAt.value >= minGapMs) {
           void runLiveAnalysis(true, cand);
@@ -1882,8 +2054,10 @@ onMounted(async () => {
     },
     onAudioSlice: async (p) => {
       for (const pos of positions.value) {
-        const target = pos.candidates.find((c) => c.id === p.candidate_id);
-        if (!target) continue;
+        const owner = pos.candidates.find((c) => c.id === p.candidate_id);
+        if (!owner) continue;
+        // 停止收听后才返回的切片，若已进入下一轮则写回原来那一轮
+        const target = owner.id === sessionCandId.value ? roundTarget(owner, sessionRound) : owner;
         let patchedCount = 0;
         let backfilledCount = 0;
 
@@ -1924,10 +2098,10 @@ onMounted(async () => {
         }
 
         if (p.signals.length) {
-          target.signals = [...p.signals, ...target.signals].slice(0, 24);
+          target.signals = mergeSignals(p.signals, target.signals, 24);
         }
         await persistAllPositions();
-        if (target.id === currentCand.value?.id) {
+        if (owner.id === currentCand.value?.id) {
           scrollTranscriptToBottom();
         }
         const summaryParts: string[] = [];
@@ -1941,10 +2115,11 @@ onMounted(async () => {
         // 3. 若有纠错或补录落地，立即回灌触发一次实时分析（更新追问与五维分）
         if (
           (patchedCount > 0 || backfilledCount > 0) &&
+          target === owner &&
           autoAnalyze.value &&
           !analyzing.value
         ) {
-          void runLiveAnalysis(true, target);
+          void runLiveAnalysis(true, owner);
         }
         break;
       }
@@ -1983,7 +2158,7 @@ onBeforeUnmount(() => {
   <!-- 伴随浮窗模式（HUD） -->
   <div v-if="hudMode" class="hud-shell">
     <div class="hud-top">
-      <span class="hud-name">{{ currentCand?.name ?? "未选择" }} · {{ currentCand?.tier }}</span>
+      <span class="hud-name">{{ currentCand?.name ?? "未选择" }}<template v-if="currentCand"> · {{ ROUND_LABELS[currentRound(currentCand)] }}</template></span>
       <div class="hud-top-right">
         <span class="live-pill" :class="{ active: listening }" @click="toggleListening">
           <span class="live-dot"></span><span class="num">{{ !listening ? "收听" : listeningHere ? elapsedLabel : `${sessionCand?.name ?? "其他人"} ${elapsedLabel}` }}</span>
@@ -1991,6 +2166,15 @@ onBeforeUnmount(() => {
         <button class="btn-mini" @click="toggleHud">展开</button>
       </div>
     </div>
+
+    <DoubtBar
+      v-if="currentCand"
+      compact
+      :signals="currentCand.signals"
+      :candidate-id="currentCand.id"
+      @ask="askDoubt"
+      @resolve="handleResolveDoubt"
+    />
 
     <div v-if="activeQuestion" class="hud-card">
       <div class="eyebrow">
@@ -2007,11 +2191,6 @@ onBeforeUnmount(() => {
           {{ analyzing ? "分析中…" : "立即追问" }}
         </button>
       </div>
-    </div>
-
-    <div v-if="currentCand?.signals.length" class="hud-card">
-      <div class="eyebrow warn">● {{ currentCand.signals[0].title }}</div>
-      <div class="muted-sm">{{ currentCand.signals[0].detail }}</div>
     </div>
 
     <div class="hud-sub">
@@ -2098,6 +2277,17 @@ onBeforeUnmount(() => {
                   <button class="tree-icon" title="编辑信息/移动岗位" @click.stop="openEditFor(pos, c)">改</button>
                   <button class="tree-icon danger" title="删除此简历" @click.stop="deleteCandidateNode(pos, c)">×</button>
                 </span>
+              </span>
+              <span class="rf-tree-flow">
+                <span class="rf-pips">
+                  <i
+                    v-for="cell in roundCells(c, listening && sessionCandId === c.id)"
+                    :key="cell.key"
+                    :class="[cell.state, cell.conclusion]"
+                    :title="`${cell.label}：${cell.text}`"
+                  >{{ cell.label[0] }}</i>
+                </span>
+                <span v-if="openDoubts(c.signals).length" class="rf-tree-doubt num" :title="`${openDoubts(c.signals).length} 条存疑待核实`">存疑 {{ openDoubts(c.signals).length }}</span>
               </span>
             </div>
           </div>
@@ -2209,8 +2399,67 @@ onBeforeUnmount(() => {
           </div>
         </header>
 
-        <div class="cockpit-grid">
+        <RoundStepper :cells="cells" :viewing="viewRound || currentRound(currentCand)" :elapsed="elapsedLabel" @select="handleRoundSelect" />
+
+        <div class="rf-tabs">
+          <div class="rf-tablist" role="tablist">
+            <button v-if="!viewRound" role="tab" :aria-selected="cockpitTab === 'live'" :class="{ on: cockpitTab === 'live' }" @click="cockpitTab = 'live'">面试过程</button>
+            <button role="tab" :aria-selected="cockpitTab === 'result'" :class="{ on: cockpitTab === 'result' }" @click="cockpitTab = 'result'">
+              {{ ROUND_LABELS[viewRound || currentRound(currentCand)] }}结果
+            </button>
+          </div>
+          <div class="rf-tab-acts">
+            <template v-if="viewRound">
+              <span class="rf-dim">{{ ROUND_LABELS[viewRound] }}已归档</span>
+              <button class="rf-btn" @click="showLiveRound(hasRecord(currentCand) && !listeningHere ? 'result' : 'live')">回到{{ ROUND_LABELS[currentRound(currentCand)] }}</button>
+            </template>
+            <template v-else>
+              <label v-if="relabelOptions(currentCand).length > 1 && !listeningHere" class="rf-dim">
+                本轮是
+                <select :value="currentRound(currentCand)" @change="relabelRound(($event.target as HTMLSelectElement).value as RoundKey)">
+                  <option v-for="k in relabelOptions(currentCand)" :key="k" :value="k">{{ ROUND_LABELS[k] }}</option>
+                </select>
+              </label>
+              <button v-if="!hasRecord(currentCand) && currentCand.rounds?.length && !listeningHere" class="rf-btn" @click="undoRoundStart">
+                撤回到{{ ROUND_LABELS[currentCand.rounds[currentCand.rounds.length - 1].key] }}
+              </button>
+              <button v-if="hasRecord(currentCand) && !currentCand.round_finished && !listeningHere" class="rf-btn solid" @click="endCurrentRound">
+                结束{{ ROUND_LABELS[currentRound(currentCand)] }}
+              </button>
+              <button v-if="currentCand.round_finished && nextRoundKey" class="rf-btn solid" @click="goToRound(nextRoundKey)">
+                进入{{ ROUND_LABELS[nextRoundKey] }}
+              </button>
+            </template>
+          </div>
+        </div>
+
+        <RoundResult
+          v-if="cockpitTab === 'result' && resultView"
+          :record="resultView.record"
+          :round-key="resultView.key"
+          :conclusion="resultView.conclusion"
+          :ended-at="resultView.endedAt"
+          :candidate-name="currentCand.name"
+          :archived="resultView.archived"
+          :generating="generatingReport"
+          :uploading="uploadingAudio"
+          :calibrating="analyzingAudio"
+          @conclude="setConclusion"
+          @resolve="handleResolveDoubt"
+          @report="runGenerateReport"
+          @copy="copyReport"
+          @upload="handleUploadAudio"
+          @calibrate="runAudioCalibration"
+        />
+
+        <div v-else class="cockpit-grid">
           <section class="doc-pane">
+            <DoubtBar
+              :signals="currentCand.signals"
+              :candidate-id="currentCand.id"
+              @ask="askDoubt"
+              @resolve="handleResolveDoubt"
+            />
             <!-- 上部可折叠卡片区（速查手卡 + 焦点追问） -->
             <div class="doc-top-cards">
               <!-- 速查手卡（支持一键折叠，把空间让给实时语音区） -->
@@ -2423,7 +2672,7 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <!-- 右侧评分与雷达 -->
+          <!-- 右侧实时评分；综评、雷达与终评报告在「面试结果」选项卡 -->
           <aside class="inspector">
             <div class="score-head">
               <div style="display:flex;flex-direction:column;gap:2px;">
@@ -2433,7 +2682,7 @@ onBeforeUnmount(() => {
               <span class="verdict-pill">{{ currentCand.verdict }}</span>
             </div>
             <div v-if="scoreDeltaInfo(currentCand)" class="delta-box num" :class="{ up: (scoreDeltaInfo(currentCand)?.diff ?? 0) > 0, down: (scoreDeltaInfo(currentCand)?.diff ?? 0) < 0 }">
-              简历初评 <b>{{ scoreDeltaInfo(currentCand)?.from }}</b> → 实时 <b>{{ scoreDeltaInfo(currentCand)?.to }}</b>
+              {{ currentCand.rounds?.length ? "上一轮" : "简历初评" }} <b>{{ scoreDeltaInfo(currentCand)?.from }}</b> → 实时 <b>{{ scoreDeltaInfo(currentCand)?.to }}</b>
               <span class="delta-tag">{{ scoreDeltaInfo(currentCand)?.label }}</span>
             </div>
             <div v-if="currentCand.score_trail" class="trail-box num">
@@ -2493,69 +2742,12 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="metric-list num">
-              <div class="metric-row">
-                <div class="metric-top"><span>专业底子</span><b :class="{ unrated: currentCand.scores.tech_base.score <= 0.05 }">{{ formatDimScore(currentCand.scores.tech_base.score) }}</b></div>
-                <input v-model.number="currentCand.scores.tech_base.score" class="score-slider" type="range" min="0" max="10" step="0.5" @change="persistScoreEdit" />
-                <div v-if="currentCand.scores.tech_base.note && currentCand.scores.tech_base.note !== '待考察'" class="dim-note">{{ currentCand.scores.tech_base.note }}</div>
-              </div>
-              <div class="metric-row">
-                <div class="metric-top"><span>AI 提效</span><b :class="{ unrated: currentCand.scores.ai_leverage.score <= 0.05 }">{{ formatDimScore(currentCand.scores.ai_leverage.score) }}</b></div>
-                <input v-model.number="currentCand.scores.ai_leverage.score" class="score-slider" type="range" min="0" max="10" step="0.5" @change="persistScoreEdit" />
-                <div v-if="currentCand.scores.ai_leverage.note && currentCand.scores.ai_leverage.note !== '待考察'" class="dim-note">{{ currentCand.scores.ai_leverage.note }}</div>
-              </div>
-              <div class="metric-row">
-                <div class="metric-top"><span>可塑性</span><b :class="{ unrated: currentCand.scores.coachable.score <= 0.05 }">{{ formatDimScore(currentCand.scores.coachable.score) }}</b></div>
-                <input v-model.number="currentCand.scores.coachable.score" class="score-slider" type="range" min="0" max="10" step="0.5" @change="persistScoreEdit" />
-                <div v-if="currentCand.scores.coachable.note && currentCand.scores.coachable.note !== '待考察'" class="dim-note">{{ currentCand.scores.coachable.note }}</div>
-              </div>
-              <div class="metric-row">
-                <div class="metric-top"><span>抗压吃苦</span><b :class="{ unrated: currentCand.scores.grit.score <= 0.05 }">{{ formatDimScore(currentCand.scores.grit.score) }}</b></div>
-                <input v-model.number="currentCand.scores.grit.score" class="score-slider" type="range" min="0" max="10" step="0.5" @change="persistScoreEdit" />
-                <div v-if="currentCand.scores.grit.note && currentCand.scores.grit.note !== '待考察'" class="dim-note">{{ currentCand.scores.grit.note }}</div>
-              </div>
-              <div class="metric-row">
-                <div class="metric-top"><span>FDE 潜质</span><b :class="{ unrated: currentCand.scores.fde_pm.score <= 0.05 }">{{ formatDimScore(currentCand.scores.fde_pm.score) }}</b></div>
-                <input v-model.number="currentCand.scores.fde_pm.score" class="score-slider" type="range" min="0" max="10" step="0.5" @change="persistScoreEdit" />
-                <div v-if="currentCand.scores.fde_pm.note && currentCand.scores.fde_pm.note !== '待考察'" class="dim-note">{{ currentCand.scores.fde_pm.note }}</div>
+              <div v-for="d in DIMENSIONS" :key="d.key" class="metric-row">
+                <div class="metric-top"><span>{{ d.label }}</span><b :class="{ unrated: currentCand.scores[d.key].score <= 0.05 }">{{ formatDimScore(currentCand.scores[d.key].score) }}</b></div>
+                <input v-model.number="currentCand.scores[d.key].score" class="score-slider" type="range" min="0" max="10" step="0.5" @change="persistScoreEdit" />
+                <div v-if="currentCand.scores[d.key].note && currentCand.scores[d.key].note !== '待考察'" class="dim-note">{{ currentCand.scores[d.key].note }}</div>
               </div>
             </div>
-
-            <div class="signal-wrap">
-              <div class="section-head" style="margin-bottom:8px;">
-                <span class="section-cap" style="margin:0;">原声与简历雷达</span>
-                <div style="display:flex;gap:5px;">
-                  <button class="btn-mini" :disabled="uploadingAudio" @click="handleUploadAudio">
-                    {{ uploadingAudio ? "上传中…" : currentCand.last_audio_path ? "换录音" : "上传录音" }}
-                  </button>
-                  <button
-                    v-if="currentCand.last_audio_path"
-                    class="btn-mini"
-                    :disabled="analyzingAudio"
-                    title="亲耳重听完整归档录音，按多面试官对 1 位候选人场景重构清晰对话并刷新评分"
-                    @click="runAudioCalibration"
-                  >
-                    {{ analyzingAudio ? "重构复核中…" : "重听重构对话" }}
-                  </button>
-                </div>
-              </div>
-              <div v-if="currentCand.last_audio_path" class="audio-attached">
-                已关联录音 · 可点击「重听对照复核」
-              </div>
-              <div v-if="!currentCand.signals.length" class="muted-xs">暂无核验或原声校准条目</div>
-              <div v-for="(s, idx) in currentCand.signals" :key="idx" class="ins-card">
-                <b :class="s.kind">{{ s.title }}</b>
-                <span>{{ s.detail }}</span>
-              </div>
-            </div>
-
-            <button
-              v-if="currentCand.final_report"
-              class="btn-mini"
-              style="width:100%;"
-              @click="reportModalOpen = true"
-            >
-              查看已生成的终评报告
-            </button>
           </aside>
         </div>
       </template>
@@ -2588,7 +2780,7 @@ onBeforeUnmount(() => {
         <div class="table-box">
           <table class="num">
             <thead>
-              <tr><th>候选人</th><th>初评</th><th>专业</th><th>AI</th><th>可塑</th><th>抗压</th><th>FDE</th><th>均分</th><th>定性</th></tr>
+              <tr><th>候选人</th><th>初评</th><th>专业</th><th>AI</th><th>可塑</th><th>抗压</th><th>FDE</th><th>均分</th><th>面试进度</th><th>存疑</th><th>定性</th></tr>
             </thead>
             <tbody>
               <tr v-for="c in candidates" :key="c.id" @click="selectedId = c.id; activeTab = 'cockpit'" style="cursor:pointer;">
@@ -2600,6 +2792,17 @@ onBeforeUnmount(() => {
                 <td>{{ formatDimScore(c.scores.grit.score) }}</td>
                 <td>{{ formatDimScore(c.scores.fde_pm.score) }}</td>
                 <td><b>{{ avgScore(c) }}</b></td>
+                <td>
+                  <span class="rf-pips">
+                    <i
+                      v-for="cell in roundCells(c, listening && sessionCandId === c.id)"
+                      :key="cell.key"
+                      :class="[cell.state, cell.conclusion]"
+                      :title="`${cell.label}：${cell.text}`"
+                    >{{ cell.label[0] }}</i>
+                  </span>
+                </td>
+                <td><span v-if="openDoubts(c.signals).length" class="rf-tree-doubt num">{{ openDoubts(c.signals).length }}</span><span v-else class="muted-xs">无</span></td>
                 <td><span class="verdict-pill">{{ c.verdict }}</span></td>
               </tr>
             </tbody>
@@ -3385,26 +3588,6 @@ onBeforeUnmount(() => {
     </div>
   </div>
 
-  <!-- 终评报告弹窗 -->
-  <div v-if="reportModalOpen && currentCand" class="modal-mask" @click.self="reportModalOpen = false">
-    <div class="modal-box">
-      <div class="modal-head">
-        <b>终评报告 · {{ currentCand.name }}</b>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <button class="btn-mini" @click="copyReport">复制</button>
-          <div class="export-group">
-            <button :disabled="!!exportingFmt" @click="handleExportCandidate('docx')">Word</button>
-            <button :disabled="!!exportingFmt" @click="handleExportCandidate('xlsx')">Excel</button>
-            <button :disabled="!!exportingFmt" @click="handleExportCandidate('pdf')">PDF</button>
-            <button :disabled="!!exportingFmt" @click="handleExportCandidate('md')">MD</button>
-          </div>
-          <button class="btn-mini" @click="reportModalOpen = false">关闭</button>
-        </div>
-      </div>
-      <pre class="report-pre">{{ currentCand.final_report }}</pre>
-    </div>
-  </div>
-
   <!-- 版本升级弹窗：收听中不弹出，避免打断面试 -->
   <div v-if="updateInfo && !listening && (updateModalOpen || updateInfo.required)" class="modal-mask">
     <div class="modal-box" style="max-width:520px;">
@@ -3517,7 +3700,7 @@ onBeforeUnmount(() => {
   padding: 14px 22px; overflow: hidden; display: flex; flex-direction: column; gap: 12px; min-height: 0;
 }
 .doc-top-cards {
-  flex-shrink: 0; max-height: 54%; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
+  flex-shrink: 0; max-height: 48%; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
 }
 .cheat-strip.collapsed { padding: 9px 14px; gap: 0; }
 .focus-card.collapsed { padding: 10px 14px; }
@@ -3647,13 +3830,6 @@ onBeforeUnmount(() => {
 .metric-top b { color: var(--text-1); }
 .bar { height: 4px; border-radius: 99px; background: var(--border); overflow: hidden; }
 .bar i { display: block; height: 100%; background: var(--text-1); border-radius: 99px; }
-.ins-card {
-  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
-  padding: 10px 12px; font-size: 12.5px; color: var(--text-2); margin-bottom: 8px;
-}
-.ins-card b { display: block; color: var(--text-1); margin-bottom: 2px; font-size: 12px; }
-.ins-card b.warn { color: var(--warn); }
-.ins-card b.danger { color: var(--danger); }
 
 .page-pad { padding: 24px 30px; overflow-y: auto; flex: 1; }
 .page-head-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
@@ -3812,7 +3988,7 @@ th { color: var(--text-3); font-size: 12px; }
 }
 .ic-tree { color: var(--brand); flex-shrink: 0; opacity: 0.9; }
 .ic-file { color: var(--text-3); flex-shrink: 0; }
-.tree-child-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.tree-child-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1 0 0; }
 .nav-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .sidebar-dock {
   margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border);
@@ -3840,10 +4016,6 @@ th { color: var(--text-3); font-size: 12px; }
 .btn-icon-text:disabled { opacity: 0.55; cursor: not-allowed; }
 .tree-node.drop-target, .pos-mgr-card.drop-target {
   outline: 2px dashed var(--brand); outline-offset: 2px; border-radius: 10px; background: var(--brand-soft);
-}
-.audio-attached {
-  font-size: 11.5px; color: var(--live); background: var(--live-soft);
-  padding: 5px 9px; border-radius: 7px; margin-bottom: 8px;
 }
 .drop-banner {
   position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
@@ -3922,7 +4094,7 @@ kbd {
   display: flex; flex-direction: column; gap: 2px;
 }
 .tree-child {
-  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px 6px;
   padding: 6px 8px; border-radius: 7px; font-size: 12.5px; color: var(--text-2); cursor: pointer;
 }
 .tree-child:hover { background: var(--border); color: var(--text-1); }

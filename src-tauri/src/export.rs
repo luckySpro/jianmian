@@ -1,5 +1,8 @@
 use crate::cli_detect::find_binary;
-use crate::domain::{export_candidate_markdown, export_leaderboard_markdown, Candidate, Position, Rubric};
+use crate::domain::{
+    conclusion_label, export_candidate_markdown, export_leaderboard_markdown, round_label, Candidate,
+    FiveScores, Position, RadarSignal, Rubric, Utterance,
+};
 use chrono::Local;
 use std::fs::{self, File};
 use std::io::Write;
@@ -38,7 +41,10 @@ enum CellVal {
 }
 
 fn avg_score(c: &Candidate) -> f64 {
-    let s = &c.scores;
+    avg_five(&c.scores)
+}
+
+fn avg_five(s: &FiveScores) -> f64 {
     let vals = [
         s.tech_base.score,
         s.ai_leverage.score,
@@ -73,6 +79,49 @@ fn html_escape(s: &str) -> String {
     xml_escape(s)
 }
 
+fn signal_level(s: &RadarSignal) -> String {
+    let lv = match s.kind.as_str() {
+        "ok" => "亮点/核实",
+        "danger" => "风险预警",
+        _ => "存疑/纠错",
+    };
+    match s.resolution_label() {
+        "" => lv.to_string(),
+        label => format!("{lv}（{label}）"),
+    }
+}
+
+fn signals_block(signals: &[RadarSignal]) -> DocBlock {
+    DocBlock::Table {
+        headers: vec!["级别".to_string(), "核验条目".to_string(), "依据与说明".to_string()],
+        rows: signals
+            .iter()
+            .map(|s| vec![signal_level(s), s.title.clone(), s.detail.clone()])
+            .collect(),
+    }
+}
+
+fn transcript_block(name: &str, utterances: &[Utterance]) -> DocBlock {
+    if utterances.is_empty() {
+        return DocBlock::Paragraph("（暂无对话记录）".to_string());
+    }
+    DocBlock::Table {
+        headers: vec!["时间".to_string(), "角色".to_string(), "对话内容".to_string(), "来源/校准".to_string()],
+        rows: utterances
+            .iter()
+            .map(|u| {
+                let role = if u.role == "interviewer" { "面试官" } else { name };
+                vec![
+                    u.ts.clone(),
+                    role.to_string(),
+                    u.text.clone(),
+                    u.audio_note.clone().unwrap_or_default(),
+                ]
+            })
+            .collect(),
+    }
+}
+
 fn build_candidate_doc(cand: &Candidate, rubric: &Rubric) -> DocModel {
     let avg = avg_score(cand);
     let mut blocks = vec![
@@ -82,6 +131,7 @@ fn build_candidate_doc(cand: &Candidate, rubric: &Rubric) -> DocModel {
             rows: vec![
                 vec!["应聘岗位".to_string(), rubric.role_title.clone()],
                 vec!["候选人姓名".to_string(), format!("{}（{}）", cand.name, cand.age)],
+                vec!["当前轮次".to_string(), round_label(&cand.current_round).to_string()],
                 vec!["面试场次".to_string(), cand.slot.clone()],
                 vec!["简历初评".to_string(), format!("{} · {}", cand.tier, cand.role_tag)],
                 vec!["当前定性".to_string(), format!("{}（五维均分 {:.1} / 10）", cand.verdict, avg)],
@@ -132,21 +182,7 @@ fn build_candidate_doc(cand: &Candidate, rubric: &Rubric) -> DocModel {
 
     if !cand.signals.is_empty() {
         blocks.push(DocBlock::Heading("三、原声对照复核与简历核验雷达".to_string()));
-        blocks.push(DocBlock::Table {
-            headers: vec!["级别".to_string(), "核验条目".to_string(), "依据与说明".to_string()],
-            rows: cand
-                .signals
-                .iter()
-                .map(|s| {
-                    let lv = match s.kind.as_str() {
-                        "ok" => "亮点/核实",
-                        "danger" => "风险预警",
-                        _ => "存疑/纠错",
-                    };
-                    vec![lv.to_string(), s.title.clone(), s.detail.clone()]
-                })
-                .collect(),
-        });
+        blocks.push(signals_block(&cand.signals));
     }
 
     if !cand.final_report.trim().is_empty() {
@@ -159,26 +195,24 @@ fn build_candidate_doc(cand: &Candidate, rubric: &Rubric) -> DocModel {
         }
     }
 
-    blocks.push(DocBlock::Heading("五、完整面试对话实录".to_string()));
-    if cand.utterances.is_empty() {
-        blocks.push(DocBlock::Paragraph("（暂无对话记录）".to_string()));
-    } else {
-        blocks.push(DocBlock::Table {
-            headers: vec!["时间".to_string(), "角色".to_string(), "对话内容".to_string(), "来源/校准".to_string()],
-            rows: cand
-                .utterances
-                .iter()
-                .map(|u| {
-                    let role = if u.role == "interviewer" { "面试官" } else { &cand.name };
-                    vec![
-                        u.ts.clone(),
-                        role.to_string(),
-                        u.text.clone(),
-                        u.audio_note.clone().unwrap_or_default(),
-                    ]
-                })
-                .collect(),
-        });
+    blocks.push(DocBlock::Heading(format!("五、完整面试对话实录（{}）", round_label(&cand.current_round))));
+    blocks.push(transcript_block(&cand.name, &cand.utterances));
+
+    for r in &cand.rounds {
+        blocks.push(DocBlock::Heading(format!("附：{}记录", round_label(&r.key))));
+        blocks.push(DocBlock::Bullets(vec![
+            format!("结论：{}（{}）", conclusion_label(&r.conclusion), r.verdict),
+            format!("五维均分：{:.1}", avg_five(&r.scores)),
+            format!("结束时间：{}", r.ended_at),
+            format!("小结：{}", r.progress_summary),
+        ]));
+        if !r.signals.is_empty() {
+            blocks.push(signals_block(&r.signals));
+        }
+        for line in r.final_report.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            blocks.push(DocBlock::Paragraph(line.to_string()));
+        }
+        blocks.push(transcript_block(&cand.name, &r.utterances));
     }
 
     DocModel {
@@ -634,6 +668,17 @@ pub fn export_candidate_file(
             write_pdf(&doc, path)
         }
         "xlsx" => {
+            // 前面轮次在前，当前轮次在后
+            let rounds: Vec<(&str, &[RadarSignal], &[Utterance])> = cand
+                .rounds
+                .iter()
+                .map(|r| (round_label(&r.key), r.signals.as_slice(), r.utterances.as_slice()))
+                .chain(std::iter::once((
+                    round_label(&cand.current_round),
+                    cand.signals.as_slice(),
+                    cand.utterances.as_slice(),
+                )))
+                .collect();
             let sheets = vec![
                 SheetData {
                     name: "五维评分与结论".to_string(),
@@ -651,27 +696,37 @@ pub fn export_candidate_file(
                 },
                 SheetData {
                     name: "核验与原声校准".to_string(),
-                    headers: vec!["级别".to_string(), "条目".to_string(), "详情".to_string()],
-                    rows: cand
-                        .signals
+                    headers: vec!["轮次".to_string(), "级别".to_string(), "条目".to_string(), "详情".to_string()],
+                    rows: rounds
                         .iter()
-                        .map(|s| vec![CellVal::Text(s.kind.clone()), CellVal::Text(s.title.clone()), CellVal::Text(s.detail.clone())])
+                        .flat_map(|(label, signals, _)| {
+                            signals.iter().map(move |s| {
+                                vec![
+                                    CellVal::Text(label.to_string()),
+                                    CellVal::Text(signal_level(s)),
+                                    CellVal::Text(s.title.clone()),
+                                    CellVal::Text(s.detail.clone()),
+                                ]
+                            })
+                        })
                         .collect(),
                 },
                 SheetData {
                     name: "完整对话实录".to_string(),
-                    headers: vec!["时间".to_string(), "角色".to_string(), "对话内容".to_string(), "来源/校准".to_string()],
-                    rows: cand
-                        .utterances
+                    headers: vec!["轮次".to_string(), "时间".to_string(), "角色".to_string(), "对话内容".to_string(), "来源/校准".to_string()],
+                    rows: rounds
                         .iter()
-                        .map(|u| {
-                            let role = if u.role == "interviewer" { "面试官" } else { &cand.name };
-                            vec![
-                                CellVal::Text(u.ts.clone()),
-                                CellVal::Text(role.to_string()),
-                                CellVal::Text(u.text.clone()),
-                                CellVal::Text(u.audio_note.clone().unwrap_or_default()),
-                            ]
+                        .flat_map(|(label, _, utterances)| {
+                            utterances.iter().map(move |u| {
+                                let role = if u.role == "interviewer" { "面试官" } else { &cand.name };
+                                vec![
+                                    CellVal::Text(label.to_string()),
+                                    CellVal::Text(u.ts.clone()),
+                                    CellVal::Text(role.to_string()),
+                                    CellVal::Text(u.text.clone()),
+                                    CellVal::Text(u.audio_note.clone().unwrap_or_default()),
+                                ]
+                            })
                         })
                         .collect(),
                 },

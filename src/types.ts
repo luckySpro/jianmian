@@ -144,6 +144,33 @@ export interface RadarSignal {
   kind: "ok" | "warn" | "danger" | string;
   title: string;
   detail: string;
+  /** 面试官对存疑的处理：空为待核实 */
+  resolution?: "" | "cleared" | "confirmed" | string;
+  /** 从前面轮次带过来的存疑，记录来源轮次 */
+  from_round?: string;
+}
+
+export type RoundKey = "first" | "second" | "final";
+export type RoundConclusion = "" | "pass" | "reject";
+
+/** 已归档的一轮面试；正在进行的那一轮始终保存在 Candidate 自身字段里 */
+export interface InterviewRound {
+  key: RoundKey;
+  ended_at: string;
+  conclusion: RoundConclusion;
+  verdict: string;
+  scores: FiveScores;
+  initial_scores?: FiveScores | null;
+  score_source: string;
+  score_trail?: ScoreTrail | null;
+  jj_dim_scores: JjDimScore[];
+  veto_checks: VetoCheck[];
+  next_questions: SuggestedQuestion[];
+  signals: RadarSignal[];
+  utterances: Utterance[];
+  progress_summary: string;
+  final_report: string;
+  last_audio_path: string;
 }
 
 export interface Candidate {
@@ -175,6 +202,12 @@ export interface Candidate {
   score_source?: string;
   jj_dim_scores?: JjDimScore[];
   initial_scores?: FiveScores | null;
+  /** 当前轮次，旧数据为空时按初面处理 */
+  current_round?: RoundKey | "";
+  round_finished?: boolean;
+  round_conclusion?: RoundConclusion;
+  round_ended_at?: string;
+  rounds?: InterviewRound[];
 }
 
 export interface ImportBatchResult {

@@ -92,11 +92,43 @@ pub struct SuggestedQuestion {
     pub asked: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RadarSignal {
     pub kind: String, // "ok" | "warn" | "danger"
     pub title: String,
     pub detail: String,
+    /// 面试官对存疑项的处理结论："" 待核实 | "cleared" 已澄清 | "confirmed" 确认有问题
+    #[serde(default)]
+    pub resolution: String,
+    /// 从前面轮次带过来的存疑，记录来源轮次
+    #[serde(default)]
+    pub from_round: String,
+}
+
+impl RadarSignal {
+    pub fn resolution_label(&self) -> &'static str {
+        match self.resolution.as_str() {
+            "cleared" => "面试官已澄清",
+            "confirmed" => "面试官确认有问题",
+            _ => "",
+        }
+    }
+
+    /// 是否为仍待核实的存疑。ASR 纠错也用 warn 级别，但不属于对候选人的疑问
+    pub fn is_open_doubt(&self) -> bool {
+        matches!(self.kind.as_str(), "warn" | "danger")
+            && self.resolution.is_empty()
+            && !self.title.starts_with("ASR 纠错")
+    }
+
+    /// 供提示词与纪要使用的单行文本，带上面试官的处理结论
+    pub fn to_line(&self) -> String {
+        let base = format!("- [{}] {}: {}", self.kind, self.title, self.detail);
+        match self.resolution_label() {
+            "" => base,
+            label => format!("{base}（{label}）"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +206,70 @@ pub struct Candidate {
     /// 简历初评基准分快照（面试中实时重计后保留对照，用于展示「初评 → 实时」涨跌）
     #[serde(default)]
     pub initial_scores: Option<FiveScores>,
+    /// 当前轮次："first" | "second" | "final"，旧数据为空时按初面处理
+    #[serde(default)]
+    pub current_round: String,
+    #[serde(default)]
+    pub round_finished: bool,
+    /// 当前轮次的人工结论："" 待定 | "pass" | "reject"
+    #[serde(default)]
+    pub round_conclusion: String,
+    #[serde(default)]
+    pub round_ended_at: String,
+    /// 已归档的前面轮次，按时间先后排列
+    #[serde(default)]
+    pub rounds: Vec<InterviewRound>,
+}
+
+/// 已归档的一轮面试。正在进行的那一轮始终保存在 Candidate 自身的字段里
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterviewRound {
+    pub key: String, // "first" | "second" | "final"
+    #[serde(default)]
+    pub ended_at: String,
+    #[serde(default)]
+    pub conclusion: String, // "" 待定 | "pass" | "reject"
+    #[serde(default)]
+    pub verdict: String,
+    pub scores: FiveScores,
+    #[serde(default)]
+    pub initial_scores: Option<FiveScores>,
+    #[serde(default)]
+    pub score_source: String,
+    #[serde(default)]
+    pub score_trail: Option<ScoreTrail>,
+    #[serde(default)]
+    pub jj_dim_scores: Vec<JjDimScore>,
+    #[serde(default)]
+    pub veto_checks: Vec<VetoCheck>,
+    #[serde(default)]
+    pub next_questions: Vec<SuggestedQuestion>,
+    #[serde(default)]
+    pub signals: Vec<RadarSignal>,
+    #[serde(default)]
+    pub utterances: Vec<Utterance>,
+    #[serde(default)]
+    pub progress_summary: String,
+    #[serde(default)]
+    pub final_report: String,
+    #[serde(default)]
+    pub last_audio_path: String,
+}
+
+pub fn round_label(key: &str) -> &'static str {
+    match key {
+        "second" => "二面",
+        "final" => "终面",
+        _ => "初面",
+    }
+}
+
+pub fn conclusion_label(conclusion: &str) -> &'static str {
+    match conclusion {
+        "pass" => "通过",
+        "reject" => "不通过",
+        _ => "待定",
+    }
 }
 
 fn rubric_path() -> Result<PathBuf, String> {
@@ -240,11 +336,13 @@ pub fn demo_candidates() -> Vec<Candidate> {
                     kind: "ok".to_string(),
                     title: "语气可信度高（原声校准）".to_string(),
                     detail: "回答驻场与排坑细节语速平稳，无停顿编造感。".to_string(),
+                    ..Default::default()
                 },
                 RadarSignal {
                     kind: "warn".to_string(),
                     title: "待核实 · 简历夸大风险".to_string(),
                     detail: "「主导千人级系统重构」尚未展开，建议核实个人实际职责占比。".to_string(),
+                    ..Default::default()
                 },
             ],
             utterances: vec![
@@ -293,6 +391,11 @@ pub fn demo_candidates() -> Vec<Candidate> {
             score_source: "演示样例".to_string(),
             jj_dim_scores: vec![],
             initial_scores: None,
+            current_round: String::new(),
+            round_finished: false,
+            round_conclusion: String::new(),
+            round_ended_at: String::new(),
+            rounds: vec![],
         },
         Candidate {
             id: "demo-2".to_string(),
@@ -338,6 +441,11 @@ pub fn demo_candidates() -> Vec<Candidate> {
             score_source: "演示样例".to_string(),
             jj_dim_scores: vec![],
             initial_scores: None,
+            current_round: String::new(),
+            round_finished: false,
+            round_conclusion: String::new(),
+            round_ended_at: String::new(),
+            rounds: vec![],
         },
     ]
 }
@@ -413,12 +521,27 @@ pub fn import_resume_pdf(file_path: &str) -> Result<Candidate, String> {
         score_source: String::new(),
         jj_dim_scores: vec![],
         initial_scores: None,
+        current_round: String::new(),
+        round_finished: false,
+        round_conclusion: String::new(),
+        round_ended_at: String::new(),
+        rounds: vec![],
     };
 
     let mut list = load_candidates()?;
     list.insert(0, cand.clone());
     save_candidates(&list)?;
     Ok(cand)
+}
+
+fn push_transcript_md(md: &mut String, name: &str, utterances: &[Utterance]) {
+    if utterances.is_empty() {
+        md.push_str("（暂无对话记录）\n");
+    }
+    for u in utterances {
+        let role = if u.role == "interviewer" { "面试官" } else { name };
+        md.push_str(&format!("- `[{}]` **{}**：{}\n", u.ts, role, u.text));
+    }
 }
 
 pub fn export_candidate_markdown(cand: &Candidate) -> String {
@@ -430,8 +553,9 @@ pub fn export_candidate_markdown(cand: &Candidate) -> String {
         / 5.0;
 
     let mut md = format!(
-        "# 面试纪要：{}\n\n- **场次**：{}\n- **初步评级**：{}（{}）\n- **当前定性**：{}（五维均分 {:.1}）\n\n## 五维评分\n- 专业底子：{:.1}（{}）\n- AI 提效：{:.1}（{}）\n- 可塑性：{:.1}（{}）\n- 抗压吃苦：{:.1}（{}）\n- FDE 潜质：{:.1}（{}）\n\n## 完整逐字稿\n",
+        "# 面试纪要：{}\n\n- **当前轮次**：{}\n- **场次**：{}\n- **初步评级**：{}（{}）\n- **当前定性**：{}（五维均分 {:.1}）\n\n## 五维评分\n- 专业底子：{:.1}（{}）\n- AI 提效：{:.1}（{}）\n- 可塑性：{:.1}（{}）\n- 抗压吃苦：{:.1}（{}）\n- FDE 潜质：{:.1}（{}）\n\n## 完整逐字稿\n",
         cand.name,
+        round_label(&cand.current_round),
         cand.slot,
         cand.tier,
         cand.role_tag,
@@ -444,13 +568,28 @@ pub fn export_candidate_markdown(cand: &Candidate) -> String {
         cand.scores.fde_pm.score, cand.scores.fde_pm.note,
     );
 
-    if cand.utterances.is_empty() {
-        md.push_str("（暂无对话记录）\n");
-    } else {
-        for u in &cand.utterances {
-            let role = if u.role == "interviewer" { "面试官" } else { &cand.name };
-            md.push_str(&format!("- `[{}]` **{}**：{}\n", u.ts, role, u.text));
+    push_transcript_md(&mut md, &cand.name, &cand.utterances);
+    for r in &cand.rounds {
+        md.push_str(&format!(
+            "\n## {}记录\n- **结论**：{}（{}）\n- **结束时间**：{}\n- **小结**：{}\n",
+            round_label(&r.key),
+            conclusion_label(&r.conclusion),
+            r.verdict,
+            r.ended_at,
+            r.progress_summary
+        ));
+        if !r.signals.is_empty() {
+            md.push_str("\n### 核验与存疑\n");
+            for s in &r.signals {
+                md.push_str(&s.to_line());
+                md.push('\n');
+            }
         }
+        if !r.final_report.trim().is_empty() {
+            md.push_str(&format!("\n### 终评报告\n{}\n", r.final_report));
+        }
+        md.push_str("\n### 逐字稿\n");
+        push_transcript_md(&mut md, &cand.name, &r.utterances);
     }
     md
 }
@@ -509,6 +648,11 @@ pub fn create_candidate(
         score_source: String::new(),
         jj_dim_scores: vec![],
         initial_scores: None,
+        current_round: String::new(),
+        round_finished: false,
+        round_conclusion: String::new(),
+        round_ended_at: String::new(),
+        rounds: vec![],
     };
     let mut list = load_candidates()?;
     list.insert(0, cand.clone());
@@ -706,6 +850,11 @@ pub fn create_candidate_in_position(
         score_source: String::new(),
         jj_dim_scores: vec![],
         initial_scores: None,
+        current_round: String::new(),
+        round_finished: false,
+        round_conclusion: String::new(),
+        round_ended_at: String::new(),
+        rounds: vec![],
     };
     let mut list = load_positions()?;
     let target = list
@@ -780,6 +929,11 @@ pub fn import_resume_pdf_to_position(
         score_source: String::new(),
         jj_dim_scores: vec![],
         initial_scores: None,
+        current_round: String::new(),
+        round_finished: false,
+        round_conclusion: String::new(),
+        round_ended_at: String::new(),
+        rounds: vec![],
     };
 
     let mut list = load_positions()?;
@@ -940,5 +1094,59 @@ mod tests {
             serde_json::from_str(r#"{"role_title":"销售","custom_questions":["问题1"]}"#).unwrap();
         assert_eq!(r.role_title, "销售");
         assert_eq!(r.key_traits, "");
+    }
+
+    #[test]
+    fn candidate_without_round_fields_still_loads() {
+        let mut v = serde_json::to_value(&demo_candidates()[0]).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        for k in ["current_round", "round_finished", "round_conclusion", "round_ended_at", "rounds"] {
+            obj.remove(k);
+        }
+        for s in obj["signals"].as_array_mut().unwrap() {
+            let s = s.as_object_mut().unwrap();
+            s.remove("resolution");
+            s.remove("from_round");
+        }
+        let c: Candidate = serde_json::from_value(v).unwrap();
+        assert_eq!(round_label(&c.current_round), "初面");
+        assert!(c.rounds.is_empty());
+        assert!(c.signals[1].is_open_doubt());
+    }
+
+    #[test]
+    fn markdown_export_keeps_archived_rounds() {
+        let mut c = demo_candidates()[0].clone();
+        c.rounds = vec![InterviewRound {
+            key: "first".to_string(),
+            ended_at: "2026-12-22 15:00".to_string(),
+            conclusion: "pass".to_string(),
+            verdict: "重点推进".to_string(),
+            scores: c.scores.clone(),
+            initial_scores: None,
+            score_source: String::new(),
+            score_trail: None,
+            jj_dim_scores: vec![],
+            veto_checks: vec![],
+            next_questions: vec![],
+            signals: vec![RadarSignal {
+                kind: "warn".to_string(),
+                title: "存疑 · 出差意愿".to_string(),
+                detail: "说法前后不一".to_string(),
+                resolution: "cleared".to_string(),
+                ..Default::default()
+            }],
+            utterances: c.utterances.clone(),
+            progress_summary: String::new(),
+            final_report: String::new(),
+            last_audio_path: String::new(),
+        }];
+        c.current_round = "second".to_string();
+        c.utterances.clear();
+        let md = export_candidate_markdown(&c);
+        assert!(md.contains("**当前轮次**：二面"));
+        assert!(md.contains("## 初面记录"));
+        assert!(md.contains("说法前后不一（面试官已澄清）"));
+        assert!(md.contains("两次银行客户现场"));
     }
 }
