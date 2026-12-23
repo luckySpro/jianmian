@@ -52,8 +52,9 @@ fn parse_agy_models(raw: &str) -> Vec<ModelOption> {
             .split_whitespace()
             .next()
             .unwrap_or("");
+        // 部分模型名不带版本号，例如 gemini-helium-medium
         let looks_like_id = id.contains('-')
-            && id.chars().any(|c| c.is_ascii_digit())
+            && (id.starts_with("gemini-") || id.chars().any(|c| c.is_ascii_digit()))
             && id
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-._".contains(c));
@@ -170,7 +171,9 @@ pub async fn list_models(cfg: &AppConfig) -> Result<ModelList, String> {
                 .map(|raw| parse_agy_models(&raw)),
             &[
                 "gemini-4-hydrogen-medium",
+                "gemini-helium-medium",
                 "gemini-4-carbon-medium",
+                "gemini-4-neon-medium",
                 "gemini-3.8-flash-high",
                 "gemini-3.8-flash-medium",
                 "gemini-3.8-flash-low",
@@ -255,6 +258,19 @@ mod tests {
         assert_eq!(
             ids(&parse_agy_models(raw)),
             ["gemini-3.8-flash-high", "gemini-3.8-flash-low"]
+        );
+    }
+
+    #[test]
+    fn agy_keeps_models_without_version_number() {
+        let raw = "gemini-4-neon-medium\ngemini-helium-medium\ngemini-pro-orchestrator  Orchestrator (Carbon)\nbuilt-in models\n";
+        assert_eq!(
+            ids(&parse_agy_models(raw)),
+            [
+                "gemini-4-neon-medium",
+                "gemini-helium-medium",
+                "gemini-pro-orchestrator"
+            ]
         );
     }
 

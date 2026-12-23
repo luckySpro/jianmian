@@ -60,7 +60,7 @@ export async function detectLocalClis(): Promise<CliToolStatus[]> {
 export async function listModels(cfg: AppConfig): Promise<ModelList> {
   if (isTauri()) return invoke<ModelList>("cmd_list_models", { cfg });
   const demo: Record<string, string[]> = {
-    agy: ["gemini-4-hydrogen-medium", "gemini-4-carbon-medium", "gemini-3.8-flash-medium"],
+    agy: ["gemini-4-hydrogen-medium", "gemini-helium-medium", "gemini-4-carbon-medium", "gemini-3.8-flash-medium"],
     claude: ["sonnet", "opus", "haiku"],
     codex: ["gpt-6.3-astra", "gpt-6.2-sol"],
     gemini: ["auto", "pro", "flash"],
