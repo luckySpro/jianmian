@@ -95,6 +95,15 @@ export interface AudioDeviceItem {
   label: string;
 }
 
+/** 岗位的一个评分维度；key 是评分的存储键 */
+export interface ScoreDimension {
+  key: string;
+  name: string;
+  /** 相对权重，不要求合计 100；0 表示只打分、不计入均分 */
+  weight: number;
+  criteria: string;
+}
+
 export interface Rubric {
   role_title: string;
   core_goal: string;
@@ -102,6 +111,8 @@ export interface Rubric {
   pragmatic_bar: string;
   custom_questions: string[];
   extra_notes: string;
+  /** 旧数据没有这一项时沿用默认五维 */
+  dimensions?: ScoreDimension[];
 }
 
 export interface DimensionScore {
@@ -115,13 +126,8 @@ export interface JjDimScore {
   note: string;
 }
 
-export interface FiveScores {
-  tech_base: DimensionScore;
-  ai_leverage: DimensionScore;
-  coachable: DimensionScore;
-  grit: DimensionScore;
-  fde_pm: DimensionScore;
-}
+/** 维度 key → 评分 */
+export type Scores = Record<string, DimensionScore>;
 
 export interface Utterance {
   id: string;
@@ -159,8 +165,10 @@ export interface InterviewRound {
   ended_at: string;
   conclusion: RoundConclusion;
   verdict: string;
-  scores: FiveScores;
-  initial_scores?: FiveScores | null;
+  scores: Scores;
+  /** 归档时的评分维度，之后调整岗位标准不影响这一轮 */
+  dimensions?: ScoreDimension[];
+  initial_scores?: Scores | null;
   score_source: string;
   score_trail?: ScoreTrail | null;
   jj_dim_scores: JjDimScore[];
@@ -184,7 +192,7 @@ export interface Candidate {
   summary: string;
   verdict: string;
   focus_points: string[];
-  scores: FiveScores;
+  scores: Scores;
   next_questions: SuggestedQuestion[];
   signals: RadarSignal[];
   utterances: Utterance[];
@@ -201,7 +209,7 @@ export interface Candidate {
   score_trail?: ScoreTrail | null;
   score_source?: string;
   jj_dim_scores?: JjDimScore[];
-  initial_scores?: FiveScores | null;
+  initial_scores?: Scores | null;
   /** 当前轮次，旧数据为空时按初面处理 */
   current_round?: RoundKey | "";
   round_finished?: boolean;
@@ -235,7 +243,7 @@ export interface AnalysisResult {
   progress_summary: string;
   verdict: string;
   verdict_reason: string;
-  scores: FiveScores;
+  scores: Scores;
   next_questions: SuggestedQuestion[];
   signals: RadarSignal[];
   engine: string;
@@ -252,7 +260,7 @@ export interface ParsedResumeMeta {
   focus_points: string[];
   starter_questions: string[];
   resume_text?: string | null;
-  scores?: FiveScores;
+  scores?: Scores;
 }
 
 export interface UpdateInfo {

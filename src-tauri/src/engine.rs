@@ -1,6 +1,6 @@
 use crate::cli_detect::find_binary;
 use crate::config::AppConfig;
-use crate::domain::{conclusion_label, round_label, Candidate, DimensionScore, FiveScores, RadarSignal, Rubric, SuggestedQuestion};
+use crate::domain::{conclusion_label, round_label, Candidate, build_dimensions, default_dimensions, dim_score, score_text, weighted_avg, DimensionScore, RadarSignal, Rubric, ScoreDimension, Scores, SuggestedQuestion};
 use crate::qwen;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,7 +14,7 @@ pub struct AnalysisResult {
     pub progress_summary: String,
     pub verdict: String,
     pub verdict_reason: String,
-    pub scores: FiveScores,
+    pub scores: Scores,
     pub next_questions: Vec<SuggestedQuestion>,
     pub signals: Vec<RadarSignal>,
     pub engine: String,
@@ -32,7 +32,7 @@ pub struct ParsedResumeMeta {
     pub focus_points: Vec<String>,
     pub starter_questions: Vec<String>,
     pub resume_text: Option<String>,
-    pub scores: FiveScores,
+    pub scores: Scores,
 }
 
 fn has_effort_suffix(model: &str) -> bool {
@@ -396,8 +396,45 @@ fn render_rounds(cand: &Candidate) -> String {
     out
 }
 
-fn read_dim(v: &Value, key: &str, fallback: &DimensionScore) -> DimensionScore {
-    let obj = &v[key];
+/// 评分维度清单，写进提示词
+fn render_dims(dims: &[ScoreDimension]) -> String {
+    let total: f32 = dims.iter().map(|d| d.weight).sum();
+    let mut out = String::from(
+        "【本岗位评分维度（只按这些维度评分和定性，权重越高越重要；岗位没列出的能力不打分，也不因此扣分）】",
+    );
+    for d in dims {
+        let weight = if d.weight > 0.0 && total > 0.0 {
+            format!("权重 {:.0}%", d.weight / total * 100.0)
+        } else {
+            "仅供参考，不计入均分".to_string()
+        };
+        out.push_str(&format!("\n- {}（{}，字段 {}）", d.name, weight, d.key));
+        if !d.criteria.trim().is_empty() {
+            out.push_str(&format!("：{}", d.criteria.trim()));
+        }
+    }
+    out
+}
+
+/// 输出 JSON 里 scores 部分的模板
+fn scores_template(dims: &[ScoreDimension], note: &str) -> String {
+    let fields: serde_json::Map<String, Value> = dims
+        .iter()
+        .map(|d| (d.key.clone(), json!({ "score": 0, "note": note })))
+        .collect();
+    Value::Object(fields).to_string()
+}
+
+/// 按岗位维度读取 AI 返回的评分
+fn read_scores(v: &Value, dims: &[ScoreDimension], current: &Scores) -> Scores {
+    dims.iter()
+        .map(|d| (d.key.clone(), read_dim(v, d, &dim_score(current, d))))
+        .collect()
+}
+
+fn read_dim(v: &Value, dim: &ScoreDimension, fallback: &DimensionScore) -> DimensionScore {
+    // 模型偶尔会用维度名称而不是字段名作键
+    let obj = v.get(&dim.key).unwrap_or(&v[dim.name.as_str()]);
     let raw_score = obj["score"].as_f64();
     let score = match raw_score {
         Some(x) if x <= 0.05 => {
@@ -422,13 +459,14 @@ fn read_dim(v: &Value, key: &str, fallback: &DimensionScore) -> DimensionScore {
     DimensionScore { score, note }
 }
 
-/// 实时分析逐字稿，返回下一句追问、五维评分、核验雷达与定性（受全局设置中 5 项出题策略驱动）
+/// 实时分析逐字稿，返回下一句追问、各维度评分、核验雷达与定性（受全局设置中 5 项出题策略驱动）
 pub async fn analyze_live(
     cfg: &AppConfig,
     cand: &Candidate,
     rubric: &Rubric,
     elapsed_sec: u32,
 ) -> Result<AnalysisResult, String> {
+    let dims = rubric.dims();
     let start = Instant::now();
     let transcript = if cand.utterances.is_empty() {
         "（暂无对话内容，请基于简历给出最推荐的开场 2 问）".to_string()
@@ -475,14 +513,14 @@ pub async fn analyze_live(
         )
     } else if progress < 0.75 {
         format!(
-            "【面试节奏】已进行 {}分{}秒 / 预计{}分钟（中段：针对具体项目与 AI 实战排坑做多轮递进深挖）。",
+            "【面试节奏】已进行 {}分{}秒 / 预计{}分钟（中段：针对具体项目与高权重评分维度做多轮递进深挖）。",
             elapsed_sec / 60,
             elapsed_sec % 60,
             cfg.q_target_duration_min
         )
     } else {
         format!(
-            "【面试节奏】已进行 {}分{}秒 / 预计{}分钟（后段收口：优先补齐未覆盖母题、驻场/抗压态度与预期确认）。",
+            "【面试节奏】已进行 {}分{}秒 / 预计{}分钟（后段收口：优先补齐未覆盖母题、仍待评的维度与预期确认）。",
             elapsed_sec / 60,
             elapsed_sec % 60,
             cfg.q_target_duration_min
@@ -504,7 +542,7 @@ pub async fn analyze_live(
         String::new()
     };
 
-    // 3. 母题覆盖率 & 五维盲区自动补盲
+    // 3. 母题覆盖率 & 评分维度盲区自动补盲
     let blindspot_block = if cfg.q_auto_fill_blindspots {
         let uncovered_qs: Vec<&String> = rubric
             .custom_questions
@@ -512,15 +550,10 @@ pub async fn analyze_live(
             .filter(|q| !cand.covered_rubric_questions.contains(q))
             .collect();
         let mut blind_dims = Vec::new();
-        for (name, dim) in [
-            ("专业底子", &cand.scores.tech_base),
-            ("AI 提效", &cand.scores.ai_leverage),
-            ("可塑性", &cand.scores.coachable),
-            ("抗压吃苦", &cand.scores.grit),
-            ("FDE 潜质", &cand.scores.fde_pm),
-        ] {
+        for d in &dims {
+            let dim = dim_score(&cand.scores, d);
             if dim.score <= 0.05 || dim.note.contains("待考察") || dim.note.contains("暂未考察") {
-                blind_dims.push(name);
+                blind_dims.push(d.name.as_str());
             }
         }
         let mut s = String::new();
@@ -584,22 +617,30 @@ pub async fn analyze_live(
         txt
     };
 
-    let fmt_dim = |label: &str, d: &DimensionScore| -> String {
-        if d.score > 0.05 {
-            format!("- {label}: {:.1} ({})", d.score, d.note)
-        } else {
-            format!("- {label}: 待评")
-        }
-    };
+    let baseline = dims
+        .iter()
+        .map(|d| {
+            let s = dim_score(&cand.scores, d);
+            if s.score > 0.05 {
+                format!("- {}: {:.1} ({})", d.name, s.score, s.note)
+            } else {
+                format!("- {}: 待评", d.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let baseline_block = format!(
-        "\n\n【当前评分基准（来自简历初评或上轮实测，请在对话中动态重计）】\n{}\n{}\n{}\n{}\n{}\n\
+        "\n\n{}\n\n【当前评分基准（来自简历初评或上轮实测，请在对话中动态重计）】\n{baseline}\n\
         重计规则：对话中已验证的维度请结合实测表现果断加减分并更新简短依据（实测更强就加分，露馅/注水就扣分）；本轮尚未聊到的维度请保留基准分（原待评填 0）。",
-        fmt_dim("专业底子", &cand.scores.tech_base),
-        fmt_dim("AI 提效", &cand.scores.ai_leverage),
-        fmt_dim("可塑性", &cand.scores.coachable),
-        fmt_dim("抗压吃苦", &cand.scores.grit),
-        fmt_dim("FDE 潜质", &cand.scores.fde_pm),
+        render_dims(&dims),
     );
+    let categories = dims
+        .iter()
+        .map(|d| d.name.as_str())
+        .chain(["诚实度"])
+        .collect::<Vec<_>>()
+        .join("|");
+    let scores_tpl = scores_template(&dims, "短评（未考察填0）");
 
     let sys = build_system_prompt(cand, rubric);
     let user = format!(
@@ -608,14 +649,8 @@ pub async fn analyze_live(
         {{\n\
           \"progress_summary\": \"一句话总结当前聊到哪、整体印象\",\n\
           \"resume_checks\": [{{\"tag\": \"亮点|存疑|矛盾\", \"point\": \"简洁结论(<=20字)\", \"evidence\": \"依据(<=40字)\"}}],\n\
-          \"next_questions\": [{{\"kind\": \"deep_dive|blindspot\", \"category\": \"专业抽检|AI真伪|态度试探|FDE潜质|诚实度\", \"question\": \"直接可问出口的短句\", \"why\": \"想测什么(<=20字)\", \"watch_for\": \"绿旗：...｜红旗：...\"}}],\n\
-          \"scores\": {{\n\
-            \"tech_base\": {{\"score\": 0, \"note\": \"短评（未考察填0）\"}},\n\
-            \"ai_leverage\": {{\"score\": 0, \"note\": \"短评（未考察填0）\"}},\n\
-            \"coachable\": {{\"score\": 0, \"note\": \"短评（未考察填0）\"}},\n\
-            \"grit\": {{\"score\": 0, \"note\": \"短评（未考察填0）\"}},\n\
-            \"fde_pm\": {{\"score\": 0, \"note\": \"短评（未考察填0）\"}}\n\
-          }},\n\
+          \"next_questions\": [{{\"kind\": \"deep_dive|blindspot\", \"category\": \"{categories}\", \"question\": \"直接可问出口的短句\", \"why\": \"想测什么(<=20字)\", \"watch_for\": \"绿旗：...｜红旗：...\"}}],\n\
+          \"scores\": {scores_tpl},\n\
           \"verdict\": \"强烈推荐|重点推进|继续追问|谨慎/淘汰\",\n\
           \"verdict_reason\": \"一句话定性理由\"\n\
         }}"
@@ -624,14 +659,7 @@ pub async fn analyze_live(
     let reply = invoke_llm_traced(cfg, Some(&cfg.text_model), &sys, &user, None, 90).await?;
     let val = extract_json_value(&reply.text)?;
 
-    let scores_val = &val["scores"];
-    let scores = FiveScores {
-        tech_base: read_dim(scores_val, "tech_base", &cand.scores.tech_base),
-        ai_leverage: read_dim(scores_val, "ai_leverage", &cand.scores.ai_leverage),
-        coachable: read_dim(scores_val, "coachable", &cand.scores.coachable),
-        grit: read_dim(scores_val, "grit", &cand.scores.grit),
-        fde_pm: read_dim(scores_val, "fde_pm", &cand.scores.fde_pm),
-    };
+    let scores = read_scores(&val["scores"], &dims, &cand.scores);
 
     let next_questions = val["next_questions"]
         .as_array()
@@ -705,14 +733,16 @@ pub async fn parse_resume_ai(
     // 只有 PDF 才可能是扫描件；Word / Markdown 正文再短也直接走文本解析
     let is_scanned = crate::doc_text::file_ext(pdf_path) == "pdf"
         && cand.resume_text.trim().chars().count() < 120;
-    let rubric_txt = render_rubric(rubric);
+    let dims = rubric.dims();
+    let rubric_txt = format!("{}\n\n{}", render_rubric(rubric), render_dims(&dims));
+    let scores_tpl = scores_template(&dims, "依据，或「简历未体现」");
 
     let (prompt, add_dir) = if is_scanned && cfg.analyzer_backend == "agy" && pdf_path.is_file() {
         (
             format!(
-                "请先调用 `read_file` 阅读扫描版简历 PDF：{}，识别全部文字并生成面试速查手卡与五维初评参考分（简历有证据的给1-10分，简历完全未体现的维度 score 填 0 且 note 填「简历未体现」）。\n\n{}\n\n\
+                "请先调用 `read_file` 阅读扫描版简历 PDF：{}，识别全部文字并生成面试速查手卡与各维度初评参考分（简历有证据的给1-10分，简历完全未体现的维度 score 填 0 且 note 填「简历未体现」）。\n\n{}\n\n\
                 只输出合法 JSON：\n\
-                {{\"resume_text\":\"完整正文\",\"name\":\"姓名\",\"age\":\"24岁\",\"tier\":\"S|A+|A|A-|B+|B|B-|C\",\"role_tag\":\"6-10字标签\",\"summary\":\"2-3句摘要\",\"focus_points\":[\"核查1\",\"核查2\",\"核查3\"],\"starter_questions\":[\"问题1\",\"问题2\",\"问题3\"],\"scores\":{{\"tech_base\":{{\"score\":7.5,\"note\":\"依据\"}},\"ai_leverage\":{{\"score\":0,\"note\":\"简历未体现\"}},\"coachable\":{{\"score\":0,\"note\":\"待面试考察\"}},\"grit\":{{\"score\":0,\"note\":\"待面试考察\"}},\"fde_pm\":{{\"score\":0,\"note\":\"待面试考察\"}}}}}}",
+                {{\"resume_text\":\"完整正文\",\"name\":\"姓名\",\"age\":\"24岁\",\"tier\":\"S|A+|A|A-|B+|B|B-|C\",\"role_tag\":\"6-10字标签\",\"summary\":\"2-3句摘要\",\"focus_points\":[\"核查1\",\"核查2\",\"核查3\"],\"starter_questions\":[\"问题1\",\"问题2\",\"问题3\"],\"scores\":{scores_tpl}}}",
                 pdf_path.display(),
                 rubric_txt
             ),
@@ -722,9 +752,9 @@ pub async fn parse_resume_ai(
         let excerpt: String = cand.resume_text.chars().take(16000).collect();
         (
             format!(
-                "请根据以下简历全文与招聘标准，提炼结构化面试速查手卡与五维初评参考分（简历有事实依据的给1-10分，简历未体现的维度 score 填 0 且 note 填「简历未体现」）。\n\n{}\n\n【简历原文】\n{}\n\n\
+                "请根据以下简历全文与招聘标准，提炼结构化面试速查手卡与各维度初评参考分（简历有事实依据的给1-10分，简历未体现的维度 score 填 0 且 note 填「简历未体现」）。\n\n{}\n\n【简历原文】\n{}\n\n\
                 只输出合法 JSON：\n\
-                {{\"name\":\"姓名\",\"age\":\"年龄\",\"tier\":\"S|A+|A|A-|B+|B|B-|C\",\"role_tag\":\"6-10字标签\",\"summary\":\"2-3句摘要\",\"focus_points\":[\"核查1\",\"核查2\",\"核查3\"],\"starter_questions\":[\"问题1\",\"问题2\",\"问题3\"],\"scores\":{{\"tech_base\":{{\"score\":7.5,\"note\":\"依据\"}},\"ai_leverage\":{{\"score\":0,\"note\":\"简历未体现\"}},\"coachable\":{{\"score\":0,\"note\":\"待面试考察\"}},\"grit\":{{\"score\":0,\"note\":\"待面试考察\"}},\"fde_pm\":{{\"score\":0,\"note\":\"待面试考察\"}}}}}}",
+                {{\"name\":\"姓名\",\"age\":\"年龄\",\"tier\":\"S|A+|A|A-|B+|B|B-|C\",\"role_tag\":\"6-10字标签\",\"summary\":\"2-3句摘要\",\"focus_points\":[\"核查1\",\"核查2\",\"核查3\"],\"starter_questions\":[\"问题1\",\"问题2\",\"问题3\"],\"scores\":{scores_tpl}}}",
                 rubric_txt, excerpt
             ),
             None,
@@ -754,15 +784,7 @@ pub async fn parse_resume_ai(
             .unwrap_or_default()
     };
 
-    let def_scores = FiveScores::default();
-    let sv = &val["scores"];
-    let scores = FiveScores {
-        tech_base: read_dim(sv, "tech_base", &def_scores.tech_base),
-        ai_leverage: read_dim(sv, "ai_leverage", &def_scores.ai_leverage),
-        coachable: read_dim(sv, "coachable", &def_scores.coachable),
-        grit: read_dim(sv, "grit", &def_scores.grit),
-        fde_pm: read_dim(sv, "fde_pm", &def_scores.fde_pm),
-    };
+    let scores = read_scores(&val["scores"], &dims, &Scores::new());
 
     Ok(ParsedResumeMeta {
         name: val["name"].as_str().unwrap_or(&cand.name).trim().to_string(),
@@ -811,22 +833,33 @@ pub async fn generate_final_report(
             .join("\n")
     };
     let sys = build_system_prompt(cand, rubric);
+    let dims = rubric.dims();
+    let score_lines = dims
+        .iter()
+        .map(|d| {
+            let s = dim_score(&cand.scores, d);
+            format!("- {}：{}（{}）", d.name, score_text(Some(s.score as f64)), s.note)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let user = format!(
         "面试已结束，请为候选人 **{}** 输出一份结构化中文 Markdown 面评纪要（不要用 ```markdown 包裹）。\n\n\
         【完整对话记录】\n{}\n\n\
         【原声对照 ASR 复核结果（请重点采信原声纠错与语气判断）】\n{}\n\n\
-        【当前五维评分参考】\n{}\n\n\
+        {}\n\n【当前维度评分参考（加权均分 {}）】\n{}\n\n\
         请严格包含以下 6 个章节：\n\
         ## 1. 一句话结论与录用建议（含建议等级 S~C 与定位）\n\
         ## 2. 核心亮点（结合面试原话举证）\n\
         ## 3. 疑点 / 水分 / 风险核查结果\n\
-        ## 4. 五维评分表（技术底子 / AI驾驭度 / 听话务实 / 吃苦抗压 / FDE与PM潜质）\n\
+        ## 4. 维度评分表（逐项列出上面的评分维度、权重、得分与依据）\n\
         ## 5. 若推进二面/发 Offer，需要进一步确认的关键事项\n\
         ## 6. 建议入职后前 30 天培养路径",
         cand.name,
         transcript,
         audio_review_block,
-        serde_json::to_string(&cand.scores).unwrap_or_default()
+        render_dims(&dims),
+        score_text(weighted_avg(&cand.scores, &dims)),
+        score_lines
     );
     let reply = invoke_llm_traced(cfg, Some(&cfg.text_model), &sys, &user, None, 120).await?;
     Ok(FinalReport {
@@ -1200,6 +1233,8 @@ async fn review_audio_slice(
     Ok((review, fallback_note))
 }
 
+const DIMENSION_RULES: &str = "dimensions 是面试评分维度：4-6 个，权重合计 100，按岗位实际要求的重要性分配；只列 JD 真正要求且能在面试中考察的能力，JD 没有提到 AI 工具或 AI 提效时不要设置相关维度。";
+
 /// 从粘贴的 JD 文本或导入的 PDF 岗位文件自动拆解结构化 Rubric
 pub async fn parse_jd_to_rubric(
     cfg: &AppConfig,
@@ -1218,7 +1253,7 @@ pub async fn parse_jd_to_rubric(
             format!(
                 "请先调用 `read_file` 阅读岗位需求 PDF：{}，提取岗位核心要求并转化为结构化面试标准（Rubric）。\n\n\
                 只输出合法 JSON：\n\
-                {{\"role_title\":\"岗位名称\",\"core_goal\":\"1-2句核心目标与培养定位\",\"key_traits\":\"性格、态度与软素质偏好\",\"pragmatic_bar\":\"务实录用门槛与可放宽点\",\"custom_questions\":[\"必问母题1\",\"必问母题2\",\"必问母题3\",\"必问母题4\",\"必问母题5\"],\"extra_notes\":\"薪资/出差/加分项等补充\"}}",
+                {{\"role_title\":\"岗位名称\",\"core_goal\":\"1-2句核心目标与培养定位\",\"key_traits\":\"性格、态度与软素质偏好\",\"pragmatic_bar\":\"务实录用门槛与可放宽点\",\"custom_questions\":[\"必问母题1\",\"必问母题2\",\"必问母题3\",\"必问母题4\",\"必问母题5\"],\"extra_notes\":\"薪资/出差/加分项等补充\",\"dimensions\":[{{\"name\":\"维度名(2-6字)\",\"weight\":30,\"criteria\":\"怎样算高分、怎样算低分(<=40字)\"}}]}}\n{DIMENSION_RULES}",
                 p.display()
             ),
             p.parent(),
@@ -1232,7 +1267,7 @@ pub async fn parse_jd_to_rubric(
             format!(
                 "请将以下岗位需求（JD）拆解为一份实战派结构化面试标准（Rubric），生成的通用母题要犀利、接地气、可直接拿来问候选人。\n\n【原始岗位需求】\n{}\n\n\
                 只输出合法 JSON：\n\
-                {{\"role_title\":\"岗位名称\",\"core_goal\":\"1-2句核心目标与培养定位\",\"key_traits\":\"性格、态度与软素质偏好\",\"pragmatic_bar\":\"务实录用门槛与可放宽点\",\"custom_questions\":[\"必问母题1\",\"必问母题2\",\"必问母题3\",\"必问母题4\",\"必问母题5\"],\"extra_notes\":\"薪资/出差/加分项等补充\"}}",
+                {{\"role_title\":\"岗位名称\",\"core_goal\":\"1-2句核心目标与培养定位\",\"key_traits\":\"性格、态度与软素质偏好\",\"pragmatic_bar\":\"务实录用门槛与可放宽点\",\"custom_questions\":[\"必问母题1\",\"必问母题2\",\"必问母题3\",\"必问母题4\",\"必问母题5\"],\"extra_notes\":\"薪资/出差/加分项等补充\",\"dimensions\":[{{\"name\":\"维度名(2-6字)\",\"weight\":30,\"criteria\":\"怎样算高分、怎样算低分(<=40字)\"}}]}}\n{DIMENSION_RULES}",
                 excerpt
             ),
             None,
@@ -1262,6 +1297,23 @@ pub async fn parse_jd_to_rubric(
         .filter(|v| !v.is_empty())
         .unwrap_or(def.custom_questions);
 
+    let dimensions = build_dimensions(
+        val["dimensions"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|d| {
+                        (
+                            d["name"].as_str().unwrap_or("").to_string(),
+                            d["weight"].as_f64(),
+                            d["criteria"].as_str().unwrap_or("").to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    );
+
     Ok(Rubric {
         role_title: val["role_title"].as_str().unwrap_or(&def.role_title).trim().to_string(),
         core_goal: val["core_goal"].as_str().unwrap_or(&def.core_goal).trim().to_string(),
@@ -1269,6 +1321,7 @@ pub async fn parse_jd_to_rubric(
         pragmatic_bar: val["pragmatic_bar"].as_str().unwrap_or(&def.pragmatic_bar).trim().to_string(),
         custom_questions: qs,
         extra_notes: val["extra_notes"].as_str().unwrap_or("").trim().to_string(),
+        dimensions: if dimensions.is_empty() { default_dimensions() } else { dimensions },
     })
 }
 
@@ -1320,5 +1373,30 @@ mod tests {
         let v = extract_json_value(sample).unwrap();
         assert_eq!(v["ok"], true);
         assert_eq!(v["score"], 8);
+    }
+
+    #[test]
+    fn scores_follow_position_dimensions() {
+        let dims = build_dimensions(vec![
+            ("客户沟通".to_string(), Some(70.0), "能讲清真实案例".to_string()),
+            ("抗压吃苦".to_string(), Some(30.0), String::new()),
+        ]);
+        let prompt = render_dims(&dims);
+        assert!(prompt.contains("客户沟通（权重 70%"));
+        assert!(!prompt.contains("AI 提效"));
+        assert!(!scores_template(&dims, "x").contains("ai_leverage"));
+
+        let current = Scores::from([("grit".to_string(), DimensionScore { score: 7.0, note: "旧依据".to_string() })]);
+        // 模型用名称作键也能读到；没聊到的维度保留基准分；多余的维度忽略
+        let v = json!({
+            "客户沟通": {"score": 8, "note": "案例具体"},
+            "grit": {"score": 0, "note": "未考察"},
+            "ai_leverage": {"score": 2, "note": "不该出现"}
+        });
+        let out = read_scores(&v, &dims, &current);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[&dims[0].key].score, 8.0);
+        assert_eq!(out["grit"].score, 7.0);
+        assert_eq!(out["grit"].note, "旧依据");
     }
 }
