@@ -21,12 +21,14 @@ import type {
   ModelList,
   ParsedResumeMeta,
   Position,
+  RoundKey,
   RadarSignal,
   Rubric,
   ScoreTrail,
   UpdateInfo,
   VoiceprintSummary,
 } from "./types";
+import { ROUND_LABELS } from "./rounds";
 
 export const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -335,6 +337,24 @@ export async function exportPositionWithFormat(
     format,
     outPath: target,
   });
+  return target;
+}
+
+/** 导出岗位下各候选人的面试结果；round 为空时导出全部轮次并按轮次分组 */
+export async function exportPositionResults(
+  position: Position,
+  round: RoundKey | "",
+  format: ExportFormat
+): Promise<string | null> {
+  if (!isTauri()) throw new Error("请在桌面端导出文件");
+  const meta = FORMAT_META[format];
+  const safeTitle = position.title.replace(/[/\\:*?"<>|]/g, "_");
+  const target = await save({
+    defaultPath: `面试结果_${safeTitle}_${round ? ROUND_LABELS[round] : "全部轮次"}.${meta.ext}`,
+    filters: [{ name: meta.name, extensions: [meta.ext] }],
+  });
+  if (!target) return null;
+  await invoke("cmd_export_position_results", { position, round, format, outPath: target });
   return target;
 }
 

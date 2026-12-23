@@ -1,0 +1,75 @@
+/* 终评报告的可视化排版（rp-/md-）、导出条（ex-）与岗位面试结果（pr-） */
+.rp { display: flex; flex-direction: column; gap: 10px; }
+.rp-sec {
+  --c: var(--text-2); --c-soft: var(--surface-2);
+  padding: 13px 15px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border);
+}
+.rp-sec.key { --c: var(--brand); --c-soft: var(--brand-soft); background: var(--brand-soft); border-color: transparent; }
+.rp-sec.key .rp-body { font-size: 15px; font-weight: 500; }
+.rp-sec.key .rp-no { background: var(--surface); }
+.rp-sec.ok { --c: var(--live); --c-soft: var(--live-soft); }
+.rp-sec.warn { --c: var(--warn); --c-soft: var(--warn-soft); }
+.rp-title { display: flex; align-items: center; gap: 9px; font-size: 14px; font-weight: 700; line-height: 1.45; }
+.rp-sec.key .rp-title, .rp-sec.ok .rp-title, .rp-sec.warn .rp-title { color: var(--c); }
+.rp-no {
+  flex-shrink: 0; min-width: 22px; height: 22px; padding: 0 5px; border-radius: 6px; display: grid; place-items: center;
+  font-size: 12px; background: var(--c-soft); color: var(--c);
+}
+.rp-title + .rp-body { margin-top: 9px; }
+.rp-body { font-size: 13.5px; line-height: 1.75; overflow-wrap: anywhere; }
+.rp-body > * + * { margin-top: 8px; }
+.rp-body h5 { font-size: 13.5px; font-weight: 700; }
+.rp-body ul, .rp-body ol { padding-left: 20px; }
+.rp-body li + li { margin-top: 5px; }
+.rp-body li::marker { color: var(--c); font-weight: 600; }
+.rp-body li > ul, .rp-body li > ol { margin-top: 5px; }
+.rp-body blockquote { padding: 7px 12px; border-radius: 8px; background: var(--c-soft); color: var(--text-1); }
+.rp-body code { padding: 1px 5px; border-radius: 5px; background: var(--surface-2); font-family: var(--mono); font-size: 12px; }
+.rp-body pre { padding: 10px 12px; border-radius: 8px; background: var(--surface-2); white-space: pre-wrap; font-family: var(--mono); font-size: 12px; }
+.md-table { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+.md-table table { width: 100%; border-collapse: collapse; font-size: 12.5px; line-height: 1.6; }
+.md-table th, .md-table td { padding: 8px 11px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border); }
+.md-table th { white-space: nowrap; font-size: 12px; color: var(--text-2); background: var(--surface-2); }
+.md-table td:first-child { min-width: 84px; font-weight: 600; }
+.md-table tbody tr:last-child td { border-bottom: none; }
+.md-score { white-space: nowrap; }
+.md-score b { display: inline-block; min-width: 27px; }
+.md-score .rf-bar { display: inline-block; width: 56px; margin-left: 7px; vertical-align: 2px; }
+
+/* 导出条 */
+.ex-bar {
+  display: inline-flex; align-items: center; gap: 2px; padding: 3px; flex-shrink: 0;
+  border: 1px solid var(--border-strong); border-radius: 9px; background: var(--surface);
+}
+.ex-bar .rf-dim { padding: 0 8px; white-space: nowrap; }
+.ex-bar button {
+  padding: 4px 11px; border: none; border-radius: 6px; background: transparent; color: var(--text-1);
+  font-family: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.ex-bar button:hover:not(:disabled) { background: var(--brand-soft); color: var(--brand); }
+.ex-bar button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* 岗位面试结果 */
+.pr { margin-top: 30px; }
+.pr-head { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 12px 16px; }
+.pr-h3 { font-size: 16px; font-weight: 700; }
+.pr-seg { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.pr-seg button {
+  padding: 5px 13px; border: 1px solid var(--border-strong); border-radius: 99px; background: transparent;
+  color: var(--text-2); font-family: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer;
+}
+.pr-seg button.on { background: var(--brand-soft); border-color: var(--brand); color: var(--brand); }
+.pr-empty { margin-top: 14px; }
+.pr-group { margin-top: 16px; }
+.pr-group h4 { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; font-size: 14px; }
+.pr-table { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); }
+.pr-table table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.pr-table th, .pr-table td { padding: 11px 14px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--border); }
+.pr-table th { font-size: 12px; color: var(--text-2); }
+.pr-table tbody tr { cursor: pointer; }
+.pr-table tbody tr:hover { background: var(--brand-soft); }
+.pr-table tbody tr:last-child td { border-bottom: none; }
+.pr-tag { padding: 2px 9px; border-radius: 6px; font-size: 12px; font-weight: 600; background: var(--surface-2); color: var(--text-2); }
+.pr-tag.pass { background: var(--live-soft); color: var(--live); }
+.pr-tag.reject { background: var(--danger-soft); color: var(--danger); }
+.pr-tag.hold { background: var(--warn-soft); color: var(--warn); }

@@ -164,6 +164,16 @@ fn cmd_export_position_file(
 }
 
 #[tauri::command]
+fn cmd_export_position_results(
+    position: Position,
+    round: String,
+    format: String,
+    out_path: String,
+) -> Result<(), String> {
+    export::export_position_results(&position, &round, &format, &out_path)
+}
+
+#[tauri::command]
 fn cmd_load_rubric() -> Result<Rubric, String> {
     domain::load_rubric()
 }
@@ -725,6 +735,7 @@ pub fn run() {
             cmd_open_file_in_os,
             cmd_export_candidate_file,
             cmd_export_position_file,
+            cmd_export_position_results,
             cmd_load_rubric,
             cmd_save_rubric,
             cmd_load_candidates,
