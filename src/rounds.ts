@@ -142,6 +142,23 @@ export function revertRound(c: Candidate) {
 
 /* ---------- 展示 ---------- */
 
+export interface RoundEntry {
+  record: Candidate | InterviewRound;
+  conclusion: RoundConclusion;
+  finished: boolean;
+  dimensions: ScoreDimension[];
+}
+
+/** 候选人在某一轮的结果，没有进行过则为 null；与 export/results.rs 的 round_entry 保持一致 */
+export function roundEntry(c: Candidate, key: RoundKey, dims: ScoreDimension[]): RoundEntry | null {
+  const r = c.rounds?.find((x) => x.key === key);
+  if (r) {
+    return { record: r, conclusion: r.conclusion, finished: true, dimensions: r.dimensions?.length ? r.dimensions : dims };
+  }
+  if (key !== currentRound(c) || !(hasRecord(c) || c.round_finished || c.round_conclusion)) return null;
+  return { record: c, conclusion: c.round_conclusion ?? "", finished: Boolean(c.round_finished), dimensions: dims };
+}
+
 export type RoundState = "live" | "done" | "recorded" | "ready" | "idle" | "skipped";
 
 export interface RoundCell {

@@ -7,6 +7,7 @@ import {
   ROUND_LABELS,
 } from "../rounds";
 import { dimScore, isRated, weightedAvg, weightShare } from "../dimensions";
+import ReportView from "./ReportView.vue";
 import type { Candidate, InterviewRound, RadarSignal, RoundConclusion, RoundKey, ScoreDimension } from "../types";
 
 const props = defineProps<{
@@ -102,7 +103,7 @@ const empty = computed(
             </button>
           </span>
         </div>
-        <pre v-if="record.final_report" class="rf-report">{{ record.final_report }}</pre>
+        <ReportView v-if="record.final_report" :markdown="record.final_report" />
         <p v-else class="rf-dim">本轮{{ archived ? "没有生成" : "还没有生成" }}终评报告。</p>
       </section>
 

@@ -12,6 +12,7 @@ import {
   createPosition,
   detectLocalClis,
   exportCandidateWithFormat,
+  exportPositionResults,
   exportPositionWithFormat,
   generateFinalReport,
   importAudioFromPath,
@@ -55,6 +56,8 @@ import {
 import { version as APP_VERSION } from "../package.json";
 import { listAudioInputDevices, PcmRecorder, recordVoiceprintSample } from "./audio";
 import DoubtBar from "./components/DoubtBar.vue";
+import ExportBar from "./components/ExportBar.vue";
+import PositionResults from "./components/PositionResults.vue";
 import RoundResult from "./components/RoundResult.vue";
 import DimensionEditor from "./components/DimensionEditor.vue";
 import {
@@ -1742,6 +1745,28 @@ async function handleExportPosition(format: ExportFormat) {
   }
 }
 
+async function handleExportResults(round: RoundKey | "", format: ExportFormat) {
+  if (!currentPos.value || exportingFmt.value) return;
+  exportingFmt.value = format;
+  try {
+    const saved = await exportPositionResults(currentPos.value, round, format);
+    if (saved) showToast(`已导出${round ? ROUND_LABELS[round] : "全部轮次"}面试结果 ${format.toUpperCase()}：${saved}`);
+  } catch (e) {
+    showToast(`导出面试结果失败：${String(e)}`);
+  } finally {
+    exportingFmt.value = "";
+  }
+}
+
+/** 从岗位结果表打开某位候选人的某一轮 */
+async function openRoundResult(c: Candidate, key: RoundKey) {
+  selectedId.value = c.id;
+  activeTab.value = "cockpit";
+  await nextTick();
+  viewRound.value = key === currentRound(c) ? "" : key;
+  cockpitTab.value = "result";
+}
+
 async function runCheckAgyAuth() {
   if (!config.value) return;
   testResult.value = "正在检测 AGY CLI 登录态…";
@@ -2444,12 +2469,6 @@ onBeforeUnmount(() => {
             <button v-if="config?.jj_enabled" class="btn-mini" title="jj-core V3 知识库实时查证" @click="openKbLookup">
               知识库
             </button>
-            <div class="export-group" title="按不同格式导出单人评估报告">
-              <button :disabled="!!exportingFmt" @click="handleExportCandidate('docx')">Word</button>
-              <button :disabled="!!exportingFmt" @click="handleExportCandidate('xlsx')">Excel</button>
-              <button :disabled="!!exportingFmt" @click="handleExportCandidate('pdf')">PDF</button>
-              <button :disabled="!!exportingFmt" @click="handleExportCandidate('md')">MD</button>
-            </div>
           </div>
         </header>
 
@@ -2462,6 +2481,12 @@ onBeforeUnmount(() => {
               {{ ROUND_LABELS[viewRound || currentRound(currentCand)] }}结果
             </button>
           </div>
+          <ExportBar
+            label="导出报告"
+            :busy="exportingFmt"
+            title="导出这位候选人的完整评估报告，包含已进行的所有轮次"
+            @export="handleExportCandidate"
+          />
           <div class="rf-tab-acts">
             <template v-if="viewRound">
               <span class="rf-dim">{{ ROUND_LABELS[viewRound] }}已归档</span>
@@ -2835,12 +2860,7 @@ onBeforeUnmount(() => {
             <h2 class="page-h2">横向对比总榜 · {{ currentPos.title }}</h2>
             <p class="muted-sm">仅汇总当前岗位下的 {{ candidates.length }} 位候选人，支持按格式导出移交下一环。</p>
           </div>
-          <div class="export-group">
-            <button :disabled="!!exportingFmt" @click="handleExportPosition('docx')">导出 Word</button>
-            <button :disabled="!!exportingFmt" @click="handleExportPosition('xlsx')">导出 Excel</button>
-            <button :disabled="!!exportingFmt" @click="handleExportPosition('pdf')">导出 PDF</button>
-            <button :disabled="!!exportingFmt" @click="handleExportPosition('md')">导出 MD</button>
-          </div>
+          <ExportBar label="导出总榜" :busy="exportingFmt" @export="handleExportPosition" />
         </div>
         <div class="table-box">
           <table class="num">
@@ -2869,6 +2889,7 @@ onBeforeUnmount(() => {
             </tbody>
           </table>
         </div>
+        <PositionResults :position="currentPos" :busy="exportingFmt" @export="handleExportResults" @open="openRoundResult" />
       </section>
 
       <!-- 视图 3：岗位列表与岗位标准 / JD 管理 -->
@@ -4164,16 +4185,6 @@ kbd {
 .tree-child:hover { background: var(--border); color: var(--text-1); }
 .tree-child.active { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
 .tree-empty { font-size: 11.5px; color: var(--text-3); padding: 4px 8px; }
-.export-group {
-  display: inline-flex; background: var(--bg); border: 1px solid var(--border);
-  border-radius: 8px; padding: 2px; gap: 2px;
-}
-.export-group button {
-  border: none; background: transparent; color: var(--text-1); font-size: 11.5px; font-weight: 600;
-  padding: 4px 8px; border-radius: 6px; cursor: pointer;
-}
-.export-group button:hover:not(:disabled) { background: var(--brand-soft); color: var(--brand); }
-.export-group button:disabled { opacity: 0.5; cursor: not-allowed; }
 .side-search {
   width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: 7px;
   padding: 6px 9px; color: var(--text-1); font-size: 12px; outline: none; margin-bottom: 6px;

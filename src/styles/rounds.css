@@ -68,8 +68,8 @@
 
 /* 选项卡 */
 .rf-tabs {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
-  padding: 0 22px; min-height: 42px; border-bottom: 1px solid var(--border);
+  display: grid; grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr); align-items: center;
+  gap: 6px 12px; flex-shrink: 0; padding: 0 22px; min-height: 42px; border-bottom: 1px solid var(--border);
 }
 .rf-tablist { display: flex; gap: 20px; align-self: stretch; }
 .rf-tablist button {
@@ -77,10 +77,15 @@
   color: var(--text-2); font-family: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer;
 }
 .rf-tablist button.on { color: var(--text-1); border-bottom-color: var(--brand); }
-.rf-tab-acts { display: flex; align-items: center; gap: 10px; }
+.rf-tab-acts { justify-self: end; display: flex; align-items: center; gap: 10px; }
 .rf-tab-acts select {
   margin-left: 4px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--border-strong);
   background: var(--surface); color: var(--text-1); font-size: 12px;
+}
+
+@media (max-width: 1100px) {
+  .rf-tabs { display: flex; flex-wrap: wrap; justify-content: space-between; padding-bottom: 6px; }
+  .rf-tablist { min-height: 40px; }
 }
 
 /* 存疑提醒 */
@@ -156,7 +161,6 @@
 .rf-veto { padding: 2px 9px; border-radius: 6px; font-size: 12px; background: var(--surface-2); color: var(--text-2); }
 .rf-veto.pass { background: var(--live-soft); color: var(--live); }
 .rf-veto.fail { background: var(--danger-soft); color: var(--danger); }
-.rf-report { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font); font-size: 13.5px; line-height: 1.75; }
 .rf-talk { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 12px; margin-top: 10px; font-size: 13px; line-height: 1.65; }
 .rf-talk > span:first-child { color: var(--text-2); font-weight: 600; font-size: 12px; }
 .rf-talk > span.cand { color: var(--brand); }
