@@ -176,6 +176,8 @@ const lastAnalyzeAt = ref(0);
 const asrStatusMsg = ref("");
 const asrError = ref("");
 const systemAudioSilent = ref(false);
+const SYSTEM_AUDIO_HINT =
+  "还没有收到对方的声音。如果对方已经在说话，请到「系统设置 → 隐私与安全性 → 录屏与系统录音」允许 Interview Copilot，然后停止并重新开始收听。";
 const vpModalOpen = ref(false);
 const vpNewName = ref("");
 const vpScriptIdx = ref(0);
@@ -2255,6 +2257,8 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div v-if="systemAudioSilent && listening" class="auto-err-bar">{{ SYSTEM_AUDIO_HINT }}</div>
+
     <DoubtBar
       v-if="currentCand"
       compact
@@ -2738,7 +2742,7 @@ onBeforeUnmount(() => {
               </div>
 
               <div v-if="systemAudioSilent && listeningHere" class="auto-err-bar">
-                <span>还没有收到对方的声音。如果对方已经在说话，请到「系统设置 → 隐私与安全性 → 录屏与系统录音」允许 Interview Copilot，然后停止并重新开始收听。</span>
+                <span>{{ SYSTEM_AUDIO_HINT }}</span>
               </div>
               <div v-if="asrError" class="auto-err-bar">
                 <span class="truncate">语音转写异常：{{ asrError }}</span>

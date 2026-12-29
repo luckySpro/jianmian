@@ -450,6 +450,10 @@ mod macos {
                 }
             }
 
+            // 等待或重建期间可能已经停止，不能再把声音和提示带进下一场
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             let input = tap.as_ref().map(Tap::drain).unwrap_or_default();
             if !heard && input.iter().any(|s| *s != 0.0) {
                 heard = true;
@@ -461,9 +465,9 @@ mod macos {
             }
 
             let mut pcm = resampler.process(&input);
-            if pcm.is_empty() {
-                pcm.resize(silence_needed(started.elapsed().as_secs_f64(), emitted), 0);
-            }
+            // 中断后恢复的声音要接在静音之后，时间才对得上
+            let gap = silence_needed(started.elapsed().as_secs_f64(), emitted + pcm.len() as u64);
+            pcm.splice(0..0, std::iter::repeat_n(0, gap));
             if !pcm.is_empty() {
                 emitted += pcm.len() as u64;
                 on_pcm(pcm.iter().flat_map(|s| s.to_le_bytes()).collect());
