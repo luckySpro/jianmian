@@ -10,6 +10,7 @@ mod models;
 mod qwen;
 mod speaker_embed;
 mod storage;
+mod system_audio;
 mod update;
 mod voiceprint;
 
@@ -22,7 +23,8 @@ use engine::{AnalysisResult, ParsedResumeMeta};
 use jj_client::{JjLibraryAskResult, JjLibrarySummary, JjMeInfo};
 use serde::Serialize;
 use std::fs;
-use tauri::{LogicalSize, Manager, Size, State};
+use system_audio::{Signal, SystemAudio};
+use tauri::{Emitter, LogicalSize, Manager, Size, State};
 use update::{PendingUpdate, UpdateInfo};
 use voiceprint::VoiceprintSummary;
 
@@ -659,14 +661,35 @@ async fn cmd_check_agy_auth(cfg: AppConfig) -> Result<String, String> {
 async fn cmd_asr_start(
     app: tauri::AppHandle,
     state: State<'_, AsrManager>,
+    system_audio: State<'_, SystemAudio>,
     cfg: AppConfig,
     candidate_id: String,
     candidate_name: String,
     mode: String,
 ) -> Result<(), String> {
-    state
+    system_audio.stop();
+    // macOS 的 WebView 不支持共享窗口音频，「自动」由后端直接采集系统声音
+    if cfg!(target_os = "macos") && mode == "dual" && cfg.uses_auto_candidate_channel() {
+        let (pcm_app, signal_app) = (app.clone(), app.clone());
+        system_audio
+            .start(
+                move |pcm| {
+                    let asr = pcm_app.state::<AsrManager>();
+                    let _ = tauri::async_runtime::block_on(asr.push_pcm(&pcm_app, "candidate", pcm));
+                },
+                move |signal| {
+                    let _ = signal_app.emit("system-audio-silent", signal == Signal::Silent);
+                },
+            )
+            .await?;
+    }
+    let started = state
         .start_mode(app, &cfg, &candidate_id, &candidate_name, &mode)
-        .await
+        .await;
+    if started.is_err() {
+        system_audio.stop();
+    }
+    started
 }
 
 #[tauri::command]
@@ -683,7 +706,9 @@ async fn cmd_asr_push_audio(
 async fn cmd_asr_stop(
     app: tauri::AppHandle,
     state: State<'_, AsrManager>,
+    system_audio: State<'_, SystemAudio>,
 ) -> Result<Option<String>, String> {
+    system_audio.stop();
     state.stop_all(app).await
 }
 
@@ -714,6 +739,7 @@ fn cmd_set_hud_mode(app: tauri::AppHandle, enabled: bool) -> Result<(), String> 
 pub fn run() {
     tauri::Builder::default()
         .manage(AsrManager::default())
+        .manage(SystemAudio::default())
         .manage(PendingUpdate::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())

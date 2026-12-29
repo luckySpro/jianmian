@@ -134,6 +134,15 @@ jobs:
           tar -xzf "$BUNDLE"/macos/*.app.tar.gz -C "$OUT"
           codesign --verify --deep --strict --verbose=2 "$OUT"/*.app
 
+      # 只打包不发布时，保留 dmg 供真机试用
+      - name: Upload macOS test build
+        if: runner.os == 'macOS' && needs.prepare.outputs.tag == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-test-${{ matrix.rust_target }}
+          path: src-tauri/target/${{ matrix.rust_target }}/release/bundle/dmg/*.dmg
+          retention-days: 7
+
   publish:
     name: Publish release
     needs: [prepare, build-tauri]

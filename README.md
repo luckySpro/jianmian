@@ -10,7 +10,7 @@
   - 直连阿里云百炼 `paraformer-realtime-v2` WebSocket（握手缓冲、断线自动重连最多 10 次、时间偏移对齐、实时 MP3 归档）。
   - **单麦声纹**：内置 3D-Speaker CAM++ 中文声纹模型（Apache-2.0，约 15MB，纯 Rust 本地推理，不上传声音）。每句转写按标点和停顿分段识别，一句里换了人会自动拆开；匹配上已录声纹的是面试官，其余均为候选人。未录声纹时以第一个说话的人为面试官。
   - 模型文件 `src-tauri/assets/campplus_zh_16k.onnx` 取自 npm 包 `ptmaker-voiceprint-campplus@1.0.0`，SHA-256 `761e18a075c33a34ffe3b68abf1af5f139fe2bb8707f0ef6009eca6f77ac54e2`。
-  - **线上双轨**：麦克风 = 面试官，共享会议窗口/标签页音频 = 候选人，零串音。
+  - **线上双轨**：麦克风 = 面试官，候选人声音在 macOS 14.4 及以上直接采集本机系统声音（首次使用需允许系统录音），在 Windows 上取共享会议窗口/标签页音频，也可以指定 BlackHole 等虚拟声卡。macOS 会收录所有应用播放的声音，收听时请关闭音乐等。
 - **双通道并行分析 + 原声对照 ASR 复核**：
   - **Track A**：按间隔（默认 15s）或手动「立即追问」增量输出下一句追问、按岗位自定义维度与权重的实时评分（支持手动滑块微调）与简历核验雷达。
   - **Track B**：每累计满切片时长（默认 90s）自动切出 24kbps MP3，**连同同一时间段的 ASR 逐字稿一起送给 `agy` 亲耳对照复核**（输出 ASR 纠错、语气信号、原声核实、风险预警）并回灌 Track A；停止录音时若尾片 ≥ 3s 自动补完；历史归档录音支持一键「重听对照复核」。
@@ -33,7 +33,7 @@ cd .. && npm run tauri -- build --bundles app,dmg
 1. 把应用拖进「应用程序」文件夹，双击打开，在提示框里点「完成」。
 2. 打开「系统设置 → 隐私与安全性」，在底部找到 Interview Copilot，点「仍要打开」。
 
-也可以在终端执行 `xattr -dr com.apple.quarantine "/Applications/Interview Copilot.app"`。之后在应用内升级不需要重复这一步，但 macOS 可能会重新询问麦克风权限。
+也可以在终端执行 `xattr -dr com.apple.quarantine "/Applications/Interview Copilot.app"`。之后在应用内升级不需要重复这一步，但 macOS 可能会重新询问麦克风和系统录音权限。
 
 ## 版本升级与发布
 - 应用启动时检查 GitHub Releases 的 `latest.json`，也可在「全局设置 → 外观与快捷键」手动检查。下载的安装包用内置公钥验签，不符则拒绝安装。收听中不会弹出升级提示。Linux 仅 AppImage 保证支持应用内升级。

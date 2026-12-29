@@ -54,7 +54,7 @@ import {
   openReleasesPage,
 } from "./api";
 import { version as APP_VERSION } from "../package.json";
-import { listAudioInputDevices, PcmRecorder, recordVoiceprintSample } from "./audio";
+import { IS_MAC, listAudioInputDevices, PcmRecorder, recordVoiceprintSample } from "./audio";
 import DoubtBar from "./components/DoubtBar.vue";
 import ExportBar from "./components/ExportBar.vue";
 import PositionResults from "./components/PositionResults.vue";
@@ -175,6 +175,7 @@ const focusCollapsed = ref(false);
 const lastAnalyzeAt = ref(0);
 const asrStatusMsg = ref("");
 const asrError = ref("");
+const systemAudioSilent = ref(false);
 const vpModalOpen = ref(false);
 const vpNewName = ref("");
 const vpScriptIdx = ref(0);
@@ -238,6 +239,7 @@ const newNoteText = ref("");
 
 const micRecorder = new PcmRecorder();
 const displayRecorder = new PcmRecorder();
+const autoChannelLabel = IS_MAC ? "自动：本机系统声音（macOS 14.4 及以上）" : "自动：共享会议窗口 / 标签页音频";
 let unlisteners: Array<() => void> = [];
 let clockTimer: number | null = null;
 let autoTimer: number | null = null;
@@ -969,11 +971,14 @@ async function startListening() {
     if (startingListen || listening.value) return;
   }
   startingListen = true;
+  systemAudioSilent.value = false;
   try {
     const micId = config.value.mic_device_id || undefined;
     const secId = config.value.secondary_device_id || "display";
     if (audioMode.value === "dual") {
-      if (secId === "display") {
+      if (secId === "display" && IS_MAC) {
+        // 由 asrStart 在后端采集系统声音
+      } else if (secId === "display") {
         await displayRecorder.startDisplayAudio((b64) => {
           asrPushAudio("candidate", b64).catch(() => {});
         });
@@ -1032,7 +1037,7 @@ async function startListening() {
     }, intervalMs);
     showToast(
       audioMode.value === "dual"
-        ? "已启动线上双轨（麦=面试官 / 共享音频=候选人）"
+        ? "已启动线上双轨（麦克风=面试官 / 对方声音=候选人）"
         : outdatedVoiceprints.value.length
         ? `已启动收听，但 ${outdatedVoiceprints.value.map((v) => v.label).join("、")} 的声纹需要重新录入，暂时无法识别`
         : usableVoiceprints.value.length
@@ -1054,6 +1059,7 @@ async function stopListening() {
   micRecorder.stop();
   displayRecorder.stop();
   listening.value = false;
+  systemAudioSilent.value = false;
   audioLevel.value = 0;
   livePartialText.value = "";
   const cand = sessionCand.value;
@@ -2131,6 +2137,9 @@ onMounted(async () => {
     onStatus: (p) => {
       asrStatusMsg.value = p.message;
     },
+    onSystemAudioSilent: (silent) => {
+      systemAudioSilent.value = silent;
+    },
     onAudioSlice: async (p) => {
       for (const pos of positions.value) {
         const owner = pos.candidates.find((c) => c.id === p.candidate_id);
@@ -2728,6 +2737,9 @@ onBeforeUnmount(() => {
                 <button class="btn-tiny" @click="backToSession">回到本场</button>
               </div>
 
+              <div v-if="systemAudioSilent && listeningHere" class="auto-err-bar">
+                <span>还没有收到对方的声音。如果对方已经在说话，请到「系统设置 → 隐私与安全性 → 录屏与系统录音」允许 Interview Copilot，然后停止并重新开始收听。</span>
+              </div>
               <div v-if="asrError" class="auto-err-bar">
                 <span class="truncate">语音转写异常：{{ asrError }}</span>
                 <div style="display:flex;gap:6px;flex-shrink:0;">
@@ -3277,12 +3289,13 @@ onBeforeUnmount(() => {
             <label class="field">
               <span>对手/候选人通道（双轨模式，支持耳机虚拟声卡 / iPhone 麦）</span>
               <select v-model="config.secondary_device_id">
-                <option value="display">自动：共享会议窗口 / 标签页音频</option>
+                <option value="display">{{ autoChannelLabel }}</option>
                 <option v-for="d in audioDevices" :key="d.deviceId" :value="d.deviceId">设备：{{ d.label }}</option>
               </select>
             </label>
           </div>
           <p class="muted-xs" style="margin-top:-6px;">
+            <template v-if="IS_MAC">线上双轨会直接采集本机播放的声音作为候选人，戴耳机也可以用，首次使用需允许系统录音。收听期间请关闭音乐等其他声音。macOS 低于 14.4 时可用虚拟声卡：</template>
             提示：戴耳机沟通时，可将系统输出设为含 BlackHole / Loopback 的多输出设备，此处对手通道选 BlackHole、主麦选耳机麦或 iPhone 连续互通麦，即可零串音双向拾音。
           </p>
           <div class="grid-2" style="padding-top:10px;border-top:1px solid var(--border);">
@@ -3639,13 +3652,16 @@ onBeforeUnmount(() => {
         <label class="field">
           <span>对手/候选人通道（线上双轨模式）</span>
           <select v-model="config.secondary_device_id">
-            <option value="display">自动：共享会议窗口 / 标签页音频</option>
+            <option value="display">{{ autoChannelLabel }}</option>
             <option v-for="d in audioDevices" :key="d.deviceId" :value="d.deviceId">设备：{{ d.label }}</option>
           </select>
         </label>
         <p class="muted-xs" style="line-height:1.6;">
-          <b>耳机 / Mac + iPhone 推荐用法：</b><br/>
-          • 戴耳机开视频会：系统输出用含 BlackHole 的多输出设备，对手通道选 BlackHole、主麦选耳机麦。<br/>
+          <template v-if="IS_MAC">
+            <b>线上面试：</b>保持「自动」即可，直接采集本机播放的声音，戴耳机也能收到对方。首次使用需允许系统录音，收听期间请关闭音乐等其他声音。<br/>
+          </template>
+          <b>其他用法：</b><br/>
+          • 虚拟声卡{{ IS_MAC ? "（macOS 低于 14.4 时使用）" : "" }}：系统输出用含 BlackHole 的多输出设备，对手通道选 BlackHole、主麦选耳机麦。<br/>
           • Mac + iPhone 组合：主麦选 Mac/耳机麦（面试官），对手通道选 iPhone 连续互通麦放桌上对准候选人，实现物理双轨零串音。
         </p>
         <button class="btn-primary-sm" style="padding:9px;" @click="handleSaveConfig(); audioDeviceModalOpen = false">保存设备路由</button>

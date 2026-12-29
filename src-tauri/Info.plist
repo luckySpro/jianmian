@@ -4,5 +4,7 @@
 <dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>Interview Copilot 需要访问麦克风以进行实时面试语音转写与原声归档。</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Interview Copilot 需要采集系统声音，以便在线上面试时转写对方的发言。</string>
 </dict>
 </plist>
