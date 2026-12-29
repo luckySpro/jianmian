@@ -1,5 +1,8 @@
 import type { AudioDeviceItem } from "./types";
 
+/** macOS 的 WebView 不支持共享窗口音频，候选人通道改由后端直接采集系统声音 */
+export const IS_MAC = /Macintosh/.test(navigator.userAgent);
+
 function downsampleToPcm16(input: Float32Array, inputRate: number): Int16Array {
   const targetRate = 16000;
   const ratio = inputRate / targetRate;

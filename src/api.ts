@@ -647,6 +647,7 @@ export async function subscribeAsrEvents(handlers: {
   onStatus: (p: AsrStatusPayload) => void;
   onAudioSlice: (p: AudioSlicePayload) => void;
   onError: (msg: string) => void;
+  onSystemAudioSilent: (silent: boolean) => void;
 }): Promise<UnlistenFn[]> {
   if (!isTauri()) return [];
   const u1 = await listen<AsrEventPayload>("asr-partial", (e) => handlers.onPartial(e.payload));
@@ -654,7 +655,8 @@ export async function subscribeAsrEvents(handlers: {
   const u3 = await listen<AsrStatusPayload>("asr-status", (e) => handlers.onStatus(e.payload));
   const u4 = await listen<AudioSlicePayload>("audio-calibration", (e) => handlers.onAudioSlice(e.payload));
   const u5 = await listen<string>("asr-error", (e) => handlers.onError(e.payload));
-  return [u1, u2, u3, u4, u5];
+  const u6 = await listen<boolean>("system-audio-silent", (e) => handlers.onSystemAudioSilent(e.payload));
+  return [u1, u2, u3, u4, u5, u6];
 }
 
 /** 检查新版本，没有更新时返回 null */

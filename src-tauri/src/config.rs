@@ -38,7 +38,7 @@ pub struct AppConfig {
     /// 音频输入设备路由（空字符串表示默认系统设备）
     #[serde(default)]
     pub mic_device_id: String,
-    /// 双轨候选人通道设备（"display" 表示共享标签页/窗口音频，其余为具体 audioinput deviceId 如 BlackHole / iPhone 麦）
+    /// 双轨候选人通道设备（"display" 表示自动：macOS 直接采集系统声音，其他系统共享标签页/窗口音频；其余为具体 audioinput deviceId 如 BlackHole / iPhone 麦）
     #[serde(default = "default_secondary_device")]
     pub secondary_device_id: String,
     /// 出题策略配置（全部可在「全局设置 → 出题策略与提示词」可视化管理）
@@ -89,6 +89,12 @@ fn default_true() -> bool {
 
 fn default_interview_minutes() -> u32 {
     30
+}
+
+impl AppConfig {
+    pub fn uses_auto_candidate_channel(&self) -> bool {
+        matches!(self.secondary_device_id.as_str(), "" | "display")
+    }
 }
 
 fn default_secondary_device() -> String {

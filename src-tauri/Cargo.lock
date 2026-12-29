@@ -1745,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "interview-copilot-desktop"
-version = "1.1.0"
+version = "1.2.1"
 dependencies = [
  "base64 0.22.1",
  "cfb",
@@ -1753,6 +1753,8 @@ dependencies = [
  "dirs 6.0.0",
  "encoding_rs",
  "futures-util",
+ "objc2",
+ "objc2-foundation",
  "pulldown-cmark",
  "quick-xml",
  "reqwest 0.12.28",

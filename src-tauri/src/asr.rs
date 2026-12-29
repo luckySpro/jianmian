@@ -626,6 +626,15 @@ impl AsrManager {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(pcm_base64)
             .map_err(|e| format!("解码 PCM Base64 失败: {e}"))?;
+        self.push_pcm(app, channel, bytes).await
+    }
+
+    pub async fn push_pcm(
+        &self,
+        app: &AppHandle,
+        channel: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), String> {
         let guard = self.sessions.lock().await;
         if let Some(sess) = guard.get(channel) {
             if let Ok(mut rb) = sess.ring.lock() {
